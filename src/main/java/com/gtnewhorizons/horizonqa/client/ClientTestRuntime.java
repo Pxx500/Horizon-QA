@@ -14,7 +14,6 @@ import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.network.NetworkManager;
 import net.minecraft.world.WorldSettings;
 import net.minecraft.world.WorldType;
-import net.minecraftforge.common.MinecraftForge;
 
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.lwjgl.opengl.Display;
@@ -162,7 +161,7 @@ public final class ClientTestRuntime {
                 FMLCommonHandler.instance()
                     .bus()
                     .unregister(this);
-                MinecraftForge.EVENT_BUS.unregister(ScratchWorldMobs.INSTANCE);
+                ScratchWorldMobs.INSTANCE.unregister();
                 return;
             }
             failClient("CLIENT_WORLD_LOST", "Client world was unloaded before the test run completed");
@@ -225,6 +224,7 @@ public final class ClientTestRuntime {
         HorizonQAMod.LOG.info("CLIENT_TEST scratchWorld={}", directory.getAbsolutePath());
         WorldSettings settings = new WorldSettings(0L, WorldSettings.GameType.CREATIVE, false, false, WorldType.FLAT);
         settings.enableCommands();
+        ScratchWorldMobs.INSTANCE.register(directory);
         mc.launchIntegratedServer(save, save, settings);
     }
 

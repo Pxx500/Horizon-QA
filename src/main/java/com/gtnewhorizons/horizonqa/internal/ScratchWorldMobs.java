@@ -1,11 +1,13 @@
 package com.gtnewhorizons.horizonqa.internal;
 
+import java.io.File;
 import java.util.ArrayList;
 
 import net.minecraft.entity.EntityLiving;
 import net.minecraft.world.World;
 import net.minecraft.world.WorldServer;
 import net.minecraftforge.common.DimensionManager;
+import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.entity.EntityJoinWorldEvent;
 import net.minecraftforge.event.world.WorldEvent;
 
@@ -16,14 +18,36 @@ public final class ScratchWorldMobs {
 
     public static final ScratchWorldMobs INSTANCE = new ScratchWorldMobs();
 
+    private volatile File scratchSave;
     private boolean enabled;
 
     private ScratchWorldMobs() {}
 
-    /** Changes mob spawning on the server thread in all loaded dimensions. */
+    public void register(File directory) {
+        enabled = false;
+        scratchSave = directory;
+        MinecraftForge.EVENT_BUS.register(this);
+    }
+
+    public void unregister() {
+        scratchSave = null;
+        MinecraftForge.EVENT_BUS.unregister(this);
+    }
+
+    /** All dimensions of the integrated server share the save directory chosen before launch. */
+    public boolean owns(World world) {
+        File save = scratchSave;
+        return save != null && world instanceof WorldServer
+            && save.equals(
+                world.getSaveHandler()
+                    .getWorldDirectory());
+    }
+
+    /** Changes mob spawning on the server thread in loaded dimensions of the active scratch save. */
     public void setEnabled(boolean enabled) {
         this.enabled = enabled;
         for (WorldServer world : DimensionManager.getWorlds()) {
+            if (!owns(world)) continue;
             applySpawnRule(world);
             if (!enabled) {
                 for (Object entity : new ArrayList<>(world.loadedEntityList)) {
@@ -35,12 +59,12 @@ public final class ScratchWorldMobs {
 
     @SubscribeEvent
     public void worldLoad(WorldEvent.Load event) {
-        if (!event.world.isRemote) applySpawnRule(event.world);
+        if (owns(event.world)) applySpawnRule(event.world);
     }
 
     @SubscribeEvent
     public void entityJoin(EntityJoinWorldEvent event) {
-        if (!event.world.isRemote && !enabled && event.entity instanceof EntityLiving) event.setCanceled(true);
+        if (!enabled && event.entity instanceof EntityLiving && owns(event.world)) event.setCanceled(true);
     }
 
     private void applySpawnRule(World world) {

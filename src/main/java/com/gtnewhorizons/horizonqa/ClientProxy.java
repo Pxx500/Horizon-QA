@@ -3,7 +3,6 @@ package com.gtnewhorizons.horizonqa;
 import net.minecraftforge.common.MinecraftForge;
 
 import com.gtnewhorizons.horizonqa.internal.InteractiveTestSession;
-import com.gtnewhorizons.horizonqa.internal.ScratchWorldMobs;
 import com.gtnewhorizons.horizonqa.visual.GameTestOverlayRenderer;
 import com.gtnewhorizons.horizonqa.visual.SelectionOutlineClientRenderer;
 import com.gtnewhorizons.horizonqa.visual.VisualManager;
@@ -27,7 +26,6 @@ public class ClientProxy extends CommonProxy {
             FMLCommonHandler.instance()
                 .bus()
                 .register(clientTests);
-            MinecraftForge.EVENT_BUS.register(ScratchWorldMobs.INSTANCE);
         }
         if (!HorizonQAProperties.interactiveFeaturesEnabled()) return;
         WandLabelInput.registerKeyBinding();
