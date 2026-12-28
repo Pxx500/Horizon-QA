@@ -34,6 +34,10 @@ public final class ScratchWorldMobs {
         MinecraftForge.EVENT_BUS.unregister(this);
     }
 
+    public boolean isRegistered() {
+        return scratchSave != null;
+    }
+
     /** All dimensions of the integrated server share the save directory chosen before launch. */
     public boolean owns(World world) {
         File save = scratchSave;
@@ -64,7 +68,9 @@ public final class ScratchWorldMobs {
 
     @SubscribeEvent
     public void entityJoin(EntityJoinWorldEvent event) {
-        if (!enabled && event.entity instanceof EntityLiving && owns(event.world)) event.setCanceled(true);
+        if (!enabled && event.entity instanceof EntityLiving
+            && owns(event.world)
+            && !FixtureEntities.isSpawning(event.entity)) event.setCanceled(true);
     }
 
     private void applySpawnRule(World world) {
