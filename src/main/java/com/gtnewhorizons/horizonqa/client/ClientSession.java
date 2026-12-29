@@ -23,6 +23,8 @@ import com.gtnewhorizons.horizonqa.client.ClientTaskQueue.Phase;
 import com.gtnewhorizons.horizonqa.internal.FatalErrors;
 import com.gtnewhorizons.horizonqa.internal.ScratchWorldMobs;
 
+import cpw.mods.fml.common.Loader;
+
 /** Owns the active client session, its work queue and teardown */
 public final class ClientSession {
 
@@ -34,6 +36,7 @@ public final class ClientSession {
     private final List<Runnable> cleanup = new ArrayList<>();
     private final List<String> diagnostics = new CopyOnWriteArrayList<>();
     private final FrameCapture frames;
+    private final List<WindowDriver> boundWindows = new ArrayList<>();
     private final CompletableFuture<Void> teardown = new CompletableFuture<>();
     private volatile boolean closed;
     // Publishes the original client failure for the server tick to rethrow, not mutable test state
@@ -89,6 +92,16 @@ public final class ClientSession {
 
     public ClientTaskQueue operations() {
         return operations;
+    }
+
+    public WindowDriver bindOffscreen(int id) {
+        requireClientThread();
+        if (!LwjglInput.usesSdl() || !Loader.isModLoaded("offscreen")) {
+            throw new IllegalStateException("Additional windows require Offscreen and an SDL client");
+        }
+        WindowDriver driver = new OffscreenWindowDriver(id, frames, operations);
+        boundWindows.add(driver);
+        return driver;
     }
 
     public long renderedFrames() {
@@ -186,8 +199,7 @@ public final class ClientSession {
 
     public CompletableFuture<File> capture(String checkpoint) {
         FrameCapture.validateCheckpoint(checkpoint);
-        return operations.submit(Phase.FRAME, () -> captureFrame(checkpoint))
-            .thenCompose(future -> future);
+        return operations.submitAsync(Phase.FRAME, () -> true, () -> captureFrame(checkpoint));
     }
 
     public void afterTest(Runnable action) {
@@ -280,6 +292,7 @@ public final class ClientSession {
         }
         captures = CompletableFuture.allOf(frames.pendingWrites(), finalCapture);
         List<Runnable> teardownActions = new ArrayList<>();
+        for (WindowDriver window : boundWindows) teardownActions.add(window::detach);
         teardownActions.add(LwjglInput::end);
         teardownActions.addAll(cleanup);
         teardownActions.add(() -> ClientTestRuntime.setSoundEnabled(HorizonQAProperties.clientSoundEnabled()));
