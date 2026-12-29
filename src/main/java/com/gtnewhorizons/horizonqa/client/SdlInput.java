@@ -30,6 +30,7 @@ public final class SdlInput {
 
     // The SDL filter and the client input driver share key and pointer state for each window
     private static final State main = new State();
+    // Each hosted window keeps its own held keys and buttons between input events
     private static final Map<Integer, State> hosted = new HashMap<>();
     private static ByteBuffer testKeys;
     private static SDL_EventFilter inputFilter;

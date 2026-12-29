@@ -55,7 +55,8 @@ public final class FrameCapture {
     /**
      * Reads the completed back buffer of the current window using its actual pixel dimensions.
      *
-     * @throws IllegalArgumentException if the checkpoint is not a simple artifact name or either dimension is nonpositive
+     * @throws IllegalArgumentException if the checkpoint is not a simple artifact name or either dimension is
+     *                                  nonpositive
      */
     public CompletableFuture<File> capture(String checkpoint, int width, int height) {
         validateCheckpoint(checkpoint);
