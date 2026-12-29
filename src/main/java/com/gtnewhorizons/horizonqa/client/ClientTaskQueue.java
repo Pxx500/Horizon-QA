@@ -19,18 +19,28 @@ public final class ClientTaskQueue {
 
     private final Deque<Task<?>> pending = new ArrayDeque<>();
     private boolean closed;
+    private CompletableFuture<?> inFlight;
 
     public synchronized <T> CompletableFuture<T> submit(Phase phase, Callable<T> action) {
         return submitWhenReady(phase, () -> true, action);
     }
 
     public <T> CompletableFuture<T> submitWhenReady(Phase phase, BooleanSupplier ready, Callable<T> action) {
-        return submitWhenReady(phase, ready, action, () -> {});
+        return submitAsync(phase, ready, () -> CompletableFuture.completedFuture(action.call()));
     }
 
-    /** While the queue is open, cancellation cleanup runs on the client thread before the next task. */
-    public synchronized <T> CompletableFuture<T> submitWhenReady(Phase phase, BooleanSupplier ready, Callable<T> action,
-        Runnable onCancel) {
+    /** Keeps subsequent actions queued until the host has consumed the entire gesture, including release. */
+    public <T> CompletableFuture<T> submitAsync(Phase phase, BooleanSupplier ready,
+        Callable<CompletableFuture<T>> action) {
+        return submitAsync(phase, ready, action, () -> {});
+    }
+
+    /**
+     * While the queue is open, cancellation before the action starts runs cleanup on the client thread before the next
+     * task. An action that has started completes its own work first.
+     */
+    public synchronized <T> CompletableFuture<T> submitAsync(Phase phase, BooleanSupplier ready,
+        Callable<CompletableFuture<T>> action, Runnable onCancel) {
         Task<T> task = new Task<>(phase, ready, action, onCancel);
         if (closed) task.reject();
         else pending.add(task);
@@ -47,6 +57,8 @@ public final class ClientTaskQueue {
     public void dispatch(Phase phase) {
         Task<?> task;
         synchronized (this) {
+            if (inFlight != null && !inFlight.isDone()) return;
+            inFlight = null;
             task = pending.peek();
             if (closed || task == null || task.phase != phase) return;
             pending.remove();
@@ -59,19 +71,19 @@ public final class ClientTaskQueue {
         }
     }
 
-    private static final class Task<T> {
+    private final class Task<T> {
 
         final Phase phase;
         final BooleanSupplier ready;
-        final Callable<T> action;
+        final Callable<CompletableFuture<T>> action;
         final Runnable onCancel;
         final CompletableFuture<T> result = new CompletableFuture<>();
 
-        Task(Phase phase, BooleanSupplier ready, Callable<T> action, Runnable onCancel) {
+        Task(Phase phase, BooleanSupplier ready, Callable<CompletableFuture<T>> action, Runnable onCancel) {
+            this.onCancel = onCancel;
             this.phase = phase;
             this.ready = ready;
             this.action = action;
-            this.onCancel = onCancel;
         }
 
         void reject() {
@@ -79,18 +91,28 @@ public final class ClientTaskQueue {
         }
 
         boolean execute() {
-            if (result.isCancelled()) {
-                onCancel.run();
-                return true;
-            }
             try {
-                if (!ready.getAsBoolean()) return false;
-                result.complete(action.call());
+                if (!result.isCancelled() && !ready.getAsBoolean()) return false;
+                if (!result.isCancelled()) {
+                    start();
+                    return true;
+                }
             } catch (Throwable error) {
                 result.completeExceptionally(error);
                 FatalErrors.rethrow(error);
+                return true;
             }
+            onCancel.run();
             return true;
+        }
+
+        private void start() throws Exception {
+            CompletableFuture<T> completion = action.call();
+            inFlight = completion;
+            completion.whenComplete((value, error) -> {
+                if (error == null) result.complete(value);
+                else result.completeExceptionally(error);
+            });
         }
     }
 }

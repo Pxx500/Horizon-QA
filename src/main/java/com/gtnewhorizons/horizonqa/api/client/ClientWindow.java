@@ -7,9 +7,7 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.function.LongSupplier;
 
-import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiScreen;
 
 import org.lwjgl.input.Keyboard;
@@ -19,83 +17,108 @@ import com.gtnewhorizons.horizonqa.client.ClientSession;
 import com.gtnewhorizons.horizonqa.client.ClientTaskQueue;
 import com.gtnewhorizons.horizonqa.client.ClientTaskQueue.Phase;
 import com.gtnewhorizons.horizonqa.client.LwjglInput;
+import com.gtnewhorizons.horizonqa.client.WindowDriver;
 
-/** The Minecraft window and its queued GUI operations during a client test */
+/** One window in a test. Operations share the owning test's queue and retain this window's identity */
 public final class ClientWindow {
 
     private final ClientTest owner;
     private final ClientTaskQueue operations;
-    private final LongSupplier frames;
+    private final WindowDriver driver;
     private String waitingForInput = "";
 
-    ClientWindow(ClientTest owner, ClientTaskQueue operations, LongSupplier frames) {
+    ClientWindow(ClientTest owner, ClientTaskQueue operations, WindowDriver driver) {
         this.owner = owner;
         this.operations = operations;
-        this.frames = frames;
+        this.driver = driver;
     }
 
     /** Runs an observation in this window's GUI context on the client thread */
     public CompletableFuture<Void> run(Consumer<ClientWindow> action) {
         Objects.requireNonNull(action, "action");
-        return operations.submit(Phase.END, () -> {
+        return operations.submit(Phase.END, () -> driver.observe(() -> {
             action.accept(this);
             return null;
-        });
+        }));
     }
 
     /** Returns this window's screen. Use inside an awaited client operation */
     public GuiScreen screen() {
         owner.requireClientThread();
-        return Minecraft.getMinecraft().currentScreen;
+        return driver.screen();
     }
 
-    /** Asserts this window's current screen type */
+    /**
+     * Returns the current screen as the expected type.
+     *
+     * @throws AssertionError if the window has no screen or the screen has a different type
+     */
     public <T extends GuiScreen> T screen(Class<T> type) {
         GuiScreen screen = screen();
         if (!type.isInstance(screen)) throw new AssertionError(
             "Expected " + type.getName()
-                + " in main window, last screen: "
+                + " in "
+                + driver.description()
+                + ", last screen: "
                 + (screen == null ? "<none>"
                     : screen.getClass()
                         .getName()));
         return type.cast(screen);
     }
 
-    /** Returns whether the game display exists */
+    /** Returns whether the original window still exists, without rebinding to a replacement */
     public boolean isOpen() {
         owner.requireClientThread();
-        return Display.isCreated();
+        return driver.isOpen();
     }
 
-    /** Resizes this window through its native event path and waits for its own completed frame */
+    /**
+     * Resizes through the native event path and waits for this window's completed frame.
+     * Use framebuffer pixels for the main window and logical SDL units for a hosted window.
+     *
+     * @throws IllegalArgumentException if either dimension is nonpositive
+     */
     public CompletableFuture<Void> resize(int width, int height) {
         if (width <= 0 || height <= 0) throw new IllegalArgumentException("Window dimensions must be positive");
-        return owner.resizeWindow(width, height);
+        return driver.resize(owner, width, height);
     }
 
     /** Captures a completed frame of this window */
     public CompletableFuture<File> capture(String checkpoint) {
-        return owner.capture(checkpoint);
+        return driver.capture(owner, checkpoint);
+    }
+
+    /** Closes a test-owned additional window. The main Minecraft window cannot be closed here */
+    public CompletableFuture<Void> close() {
+        return operations.submit(Phase.END, () -> {
+            driver.close();
+            return null;
+        });
     }
 
     void addDiagnostic(Consumer<String> output) {
-        if (!waitingForInput.isEmpty()) output.accept("main window: " + waitingForInput);
+        if (!waitingForInput.isEmpty()) output.accept(driver.description() + ": " + waitingForInput);
     }
 
     private GuiScreen requireScreen() {
         GuiScreen screen = screen();
-        if (screen == null) throw new AssertionError("Expected a screen in main window");
+        if (screen == null) throw new AssertionError("Expected a screen in " + driver.description());
         return screen;
     }
 
-    /** Waits for the pointer to render over the live target and pass its hit test without pressing a button */
+    /**
+     * Moves the virtual pointer to a live target without pressing a button or scrolling.
+     * Waits for this window's normal rendered frame and the target's readiness, repositioning when it changes.
+     * The pointer stays on the target after completion. The enclosing sequence step bounds the wait
+     */
     public CompletableFuture<Void> hover(ClientTarget target) {
-        return atTarget(target, point -> {});
+        return atTarget(target, point -> CompletableFuture.completedFuture(null));
     }
 
     /**
      * Positions the pointer and awaits a rendered, ready target. Holds the button through a subsequent frame
-     * so controls can poll it while drawing. Only the original screen receives the release, even if resized.
+     * so controls can poll it while drawing. In the main window only the original screen receives the
+     * release, even if resized. A hosted window delivers it to its current screen.
      * Cancelling the future clears held input on the client thread before the next queued operation
      */
     public CompletableFuture<Void> click(int button, ClientTarget target) {
@@ -116,15 +139,20 @@ public final class ClientWindow {
      * {@link #click(int, ClientTarget)}.
      * The nonzero delta uses raw LWJGL wheel units, normally +120 for one upward notch and -120 for one downward notch.
      * The main window receives the exact signed value once, without splitting it into repeated events.
-     * Completion confirms dispatch and input cleanup
+     * Hosted windows receive SDL notches, subject to the host's wheel settings.
+     *
+     * @throws IllegalArgumentException if the wheel delta is zero
      */
     public CompletableFuture<Void> scroll(int wheelDelta, ClientTarget target) {
         if (wheelDelta == 0) throw new IllegalArgumentException("Wheel delta must be nonzero");
         return atTarget(target, point -> {
             try {
-                LwjglInput.scroll(requireScreen(), point.x, point.y, wheelDelta);
-            } finally {
-                LwjglInput.release();
+                driver.scroll(requireScreen(), point.x, point.y, wheelDelta);
+                return driver.inputConsumed()
+                    .whenComplete((ignored, error) -> driver.release());
+            } catch (RuntimeException | Error error) {
+                driver.release();
+                throw error;
             }
         });
     }
@@ -132,8 +160,7 @@ public final class ClientWindow {
     private CompletableFuture<Void> click(int button, ClientTarget target, boolean shift) {
         if (button < 0) throw new IllegalArgumentException("Mouse button must be nonnegative");
         Click click = new Click(button, target, shift);
-        // Even a cancelled press needs a matching mouse-up to clear GuiScreen's drag state.
-        return operations.submitWhenReady(Phase.END, click::readyToRelease, this::releaseGesture, this::cancelGesture);
+        return operations.submitAsync(Phase.END, click::readyToRelease, this::finishGesture, this::cancelGesture);
     }
 
     /**
@@ -143,25 +170,25 @@ public final class ClientWindow {
      * Releases at the endpoint. A screen change, resize or handler failure aborts the gesture and clears input.
      * Cancellation releases a held drag before the next queued operation. Test teardown also releases held input.
      * Await completion before submitting another input operation.
+     *
+     * @throws IllegalArgumentException if the button is negative or the frame count is nonpositive
      */
     public CompletableFuture<Void> drag(int button, ClientTarget start, Function<ClientWindow, Point> end, int frames) {
         if (button < 0) throw new IllegalArgumentException("Mouse button must be nonnegative");
         if (frames <= 0) throw new IllegalArgumentException("Drag frames must be positive");
         Drag drag = new Drag(button, start, Objects.requireNonNull(end, "end"), frames);
-        return operations.submitWhenReady(Phase.END, drag::advance, this::releaseGesture, this::cancelGesture);
+        return operations.submitAsync(Phase.END, drag::advance, this::finishGesture, this::cancelGesture);
     }
 
-    private CompletableFuture<Void> atTarget(ClientTarget liveTarget, Consumer<Point> action) {
+    private CompletableFuture<Void> atTarget(ClientTarget liveTarget, Function<Point, CompletableFuture<Void>> action) {
         DynamicTarget target = new DynamicTarget(liveTarget);
-        return operations.submitWhenReady(Phase.END, target::ready, () -> {
-            action.accept(target.positioned.point);
-            return null;
-        });
+        return operations
+            .submitAsync(Phase.END, () -> driver.observe(target::ready), () -> action.apply(target.positioned.point));
     }
 
     private PositionedTarget position(GuiScreen screen, Point point) {
         validatePoint(screen, point.x, point.y);
-        LwjglInput.move(screen, point.x, point.y);
+        driver.move(screen, point.x, point.y);
         return new PositionedTarget(screen, point);
     }
 
@@ -180,38 +207,50 @@ public final class ClientWindow {
      * Queues a single key press and release through the active screen's normal input handling.
      * Uses a nonzero LWJGL keycode and the supplied typed character, or '\0' for a non-text key.
      * The consumer owns GUI focus. Completion confirms dispatch and input cleanup, not text acceptance.
+     * Hosted windows require the native layout's character for printable keys.
      * Requires an active screen and preserves the original handler failure while releasing held input
      */
     public CompletableFuture<Void> key(int keyCode, char character) {
         LwjglInput.validateKey(keyCode);
-        return operations.submit(Phase.END, () -> {
-            dispatchKey(keyCode, character);
-            return null;
-        });
+        return operations.submitAsync(Phase.END, () -> true, () -> dispatchKey(keyCode, character));
     }
 
-    private void dispatchKey(int keyCode, char character) {
+    private CompletableFuture<Void> dispatchKey(int keyCode, char character) {
         GuiScreen screen = requireScreen();
         try {
-            LwjglInput.key(screen, keyCode, character, true);
-            GuiScreen next = screen();
-            if (next != null) LwjglInput.key(next, keyCode, '\0', false);
-        } finally {
-            LwjglInput.release();
+            driver.key(screen, keyCode, character, true);
+            return driver.inputConsumed()
+                .thenCompose(ignored -> releaseInput(next -> driver.key(next, keyCode, '\0', false)))
+                .whenComplete((ignored, error) -> driver.release());
+        } catch (RuntimeException | Error error) {
+            driver.release();
+            throw error;
         }
+    }
+
+    private CompletableFuture<Void> releaseInput(Consumer<GuiScreen> release) {
+        GuiScreen next = driver.isOpen() ? screen() : null;
+        if (next == null) return CompletableFuture.completedFuture(null);
+        release.accept(next);
+        return driver.inputConsumed();
     }
 
     private void cancelGesture() {
         // A step timeout can cancel the future before teardown collects the pending input diagnostic.
         String reason = waitingForInput;
-        releaseGesture();
-        if (!reason.isEmpty()) ClientSession.recordLifecycleDiagnostic("main window: cancelled " + reason);
+        waitingForInput = "";
+        driver.cancelGesture();
+        if (!reason.isEmpty()) ClientSession.recordLifecycleDiagnostic(driver.description() + ": cancelled " + reason);
     }
 
-    private Void releaseGesture() {
+    private CompletableFuture<Void> finishGesture() {
         waitingForInput = "";
-        LwjglInput.finishGesture();
-        return null;
+        try {
+            return driver.finishGesture();
+        } catch (RuntimeException | Error error) {
+            driver.release();
+            throw error;
+        }
     }
 
     private final class Click {
@@ -219,6 +258,7 @@ public final class ClientWindow {
         private final int button;
         private final DynamicTarget target;
         private final boolean shift;
+        private CompletableFuture<Void> input = CompletableFuture.completedFuture(null);
         private PositionedTarget pressed;
         private boolean shiftPressed;
 
@@ -230,29 +270,42 @@ public final class ClientWindow {
 
         private boolean readyToRelease() {
             try {
-                if (pressed == null) {
-                    if (shiftPressed && !LwjglInput.hasActiveClick()) return true;
-                    if (!target.ready()) return false;
-                    if (shift && !shiftPressed) {
-                        shiftPressed = true;
-                        LwjglInput.shift(target.positioned.screen, true);
-                        if (!LwjglInput.hasActiveClick()) return true;
-                        // Shift can request a native resize before Minecraft observes the new dimensions.
-                        target.positioned = null;
-                        return target.waiting("resolving target with Shift held");
-                    }
-                    if (shift && !GuiScreen.isShiftKeyDown())
-                        throw new IllegalStateException("Shift released before click");
-                    Point point = target.positioned.point;
-                    pressed = new PositionedTarget(target.positioned.screen, point);
-                    LwjglInput.beginClick(pressed.screen, point.x, point.y, button);
-                }
-                return !LwjglInput.hasActiveClick() || pressed.hasRendered()
+                if (pressed == null && !pressAtTarget()) return false;
+                if (!input.isDone()) return target.waiting("awaiting input dispatch");
+                input.join();
+                return !driver.hasActiveClick() || pressed.hasRendered()
                     || target.waiting("awaiting rendered frame with button down at " + pressed.point);
             } catch (RuntimeException | Error error) {
-                LwjglInput.release();
+                driver.release();
                 throw error;
             }
+        }
+
+        /** Returns true after pressing the button, or when Shift already ended the gesture. */
+        private boolean pressAtTarget() {
+            if (!input.isDone()) return target.waiting("awaiting Shift dispatch");
+            input.join();
+            if (shiftPressed && !driver.hasActiveClick()) return true;
+            if (!driver.observe(target::ready)) return false;
+            GuiScreen screen = target.positioned.screen;
+            Point point = target.positioned.point;
+            if (shift && !shiftPressed) {
+                shiftPressed = true;
+                driver.shift(screen, true);
+                input = driver.inputConsumed();
+                if (input.isDone() && !driver.hasActiveClick()) return true;
+                // Shift can request a native resize before Minecraft observes the new dimensions.
+                target.positioned = null;
+                return target.waiting("resolving target with Shift held");
+            }
+            if (shift && !driver.observe(GuiScreen::isShiftKeyDown))
+                throw new IllegalStateException("Shift released before click");
+            pressed = new PositionedTarget(screen, point);
+            driver.beginClick(screen, point.x, point.y, button);
+            // A hosted window handles the press later. Hold the button through a frame drawn after that
+            input = driver.inputConsumed()
+                .thenRun(() -> { if (driver.hasActiveClick()) pressed = new PositionedTarget(screen, point); });
+            return true;
         }
     }
 
@@ -262,6 +315,7 @@ public final class ClientWindow {
         private final DynamicTarget target;
         private final Function<ClientWindow, Point> endpoint;
         private final int frames;
+        private CompletableFuture<Void> pressed;
         private PositionedTarget origin;
         private Point end;
         private Point point;
@@ -277,34 +331,40 @@ public final class ClientWindow {
 
         private void begin() {
             origin = target.positioned;
-            end = new Point(Objects.requireNonNull(endpoint.apply(ClientWindow.this), "Drag endpoint"));
+            end = new Point(
+                Objects.requireNonNull(driver.observe(() -> endpoint.apply(ClientWindow.this)), "Drag endpoint"));
             validatePoint(origin.screen, end.x, end.y);
-            LwjglInput.beginDrag(origin.screen, origin.point.x, origin.point.y, button);
-            checkScreen();
-            positionNextFrame();
+            driver.beginDrag(origin.screen, origin.point.x, origin.point.y, button);
+            pressed = driver.inputConsumed();
         }
 
         private boolean advance() {
             try {
                 if (origin == null) {
-                    if (target.ready()) begin();
+                    if (!driver.observe(target::ready)) return false;
+                    begin();
+                }
+                if (!pressed.isDone()) return target.waiting("awaiting input dispatch");
+                pressed.join();
+                checkScreen();
+                if (point == null) {
+                    positionNextFrame();
                     return false;
                 }
-                checkScreen();
-                if (ClientWindow.this.frames.getAsLong() <= positionedFrame) return false;
-                LwjglInput.dragMove(origin.screen, point.x, point.y);
+                if (driver.renderedFrames() <= positionedFrame) return false;
+                driver.dragMove(origin.screen, point.x, point.y);
                 checkScreen();
                 if (step == frames) return true;
                 positionNextFrame();
                 return false;
             } catch (RuntimeException | Error error) {
-                LwjglInput.release();
+                driver.release();
                 throw error;
             }
         }
 
         private void checkScreen() {
-            if (!origin.matches(screen()) || !LwjglInput.isDragging()) {
+            if (!origin.matches(screen()) || !driver.isDragging()) {
                 throw new IllegalStateException("Screen changed during drag");
             }
         }
@@ -315,8 +375,8 @@ public final class ClientWindow {
             point = new Point(
                 origin.point.x + (int) Math.round((end.x - origin.point.x) * progress),
                 origin.point.y + (int) Math.round((end.y - origin.point.y) * progress));
-            LwjglInput.move(origin.screen, point.x, point.y);
-            positionedFrame = ClientWindow.this.frames.getAsLong();
+            driver.move(origin.screen, point.x, point.y);
+            positionedFrame = driver.renderedFrames();
             target.waiting("drag frame " + step + "/" + frames + " at " + point);
         }
     }
@@ -360,7 +420,7 @@ public final class ClientWindow {
                 "hit-test not ready at " + positioned.point
                     + ", bounds="
                     + visible
-                    + ", displayActive="
+                    + ", mainDisplayActive="
                     + Display.isActive());
         }
 
@@ -372,7 +432,7 @@ public final class ClientWindow {
 
     private final class PositionedTarget {
 
-        final long frame = frames.getAsLong();
+        final long frame = driver.renderedFrames();
         final GuiScreen screen;
         final Point point;
         final int width;
@@ -386,7 +446,7 @@ public final class ClientWindow {
         }
 
         private boolean hasRendered() {
-            return frames.getAsLong() > frame;
+            return driver.renderedFrames() > frame;
         }
 
         private boolean matches(GuiScreen current) {

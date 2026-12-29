@@ -22,7 +22,7 @@ If you have never run a test, start with the [one-block tutorial](../getting-sta
 ## Work with clients
 
 - [Write a client test](client-tests.md) for a screen or client-side effect.
-- [Find a control, send input and capture a frame](client-input.md).
+- [Find a control, send input, use several windows and capture a frame](client-input.md).
 - [Prepare a manual laboratory](manual-labs.md) for a player to explore.
 - [Verify a change across multiple clients](multiplayer.md).
 

@@ -198,8 +198,9 @@ Click once, then wait for the resulting state in a separate step. Async waits re
 [Resolve a live target](client-input.md#targets-that-follow-the-live-gui){ #targets-that-follow-the-live-gui }, dispatch the gesture once and wait for an observable result in a separate step. Choose the [input guide](client-input.md) section for your action.
 
 - [Click a control](client-input.md#click-a-control) or [send a key](client-input.md#sending-a-single-key){ #sending-a-single-key }.
-- [Drag from a live target](client-input.md#dragging-from-a-live-target){ #dragging-from-a-live-target } or [scroll it](client-input.md#scrolling-a-live-target){ #scrolling-a-live-target }.
+- [Hover a live target](client-input.md#hovering-a-live-target), [drag from one](client-input.md#dragging-from-a-live-target){ #dragging-from-a-live-target } or [scroll it](client-input.md#scrolling-a-live-target){ #scrolling-a-live-target }.
 - [Use a held item](client-input.md#using-an-item-from-the-world){ #using-an-item-from-the-world }.
+- [Test additional Offscreen windows](client-input.md#multiple-windows-and-optional-offscreen-support).
 - [Resize the game window](client-input.md#resize-the-game-window) or [capture a frame](client-input.md#capture-a-frame).
 
 ## Automated session behavior
