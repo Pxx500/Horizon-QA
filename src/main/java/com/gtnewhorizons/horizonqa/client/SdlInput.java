@@ -28,6 +28,7 @@ import me.eigenraven.lwjgl3ify.api.Lwjgl3Aware;
 @Lwjgl3Aware
 public final class SdlInput {
 
+    // The SDL filter and the client input driver share key and pointer state for each window
     private static final State main = new State();
     private static final Map<Integer, State> hosted = new HashMap<>();
     private static ByteBuffer testKeys;
@@ -403,10 +404,10 @@ public final class SdlInput {
             injecting.remove();
         }
         String error = SDLError.SDL_GetError();
-        // Offscreen consumes hosted events inside the filter and deliberately returns false
+        // Offscreen consumes hosted events in the filter, so a successful dispatch returns false with an empty error
         if (event.window()
             .windowID() != mainWindowId()) {
-            if (queued || !error.isEmpty())
+            if (queued || !"".equals(error))
                 throw new IllegalStateException("Offscreen did not consume test input: " + error);
             return;
         }

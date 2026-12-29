@@ -47,7 +47,11 @@ public final class ClientWindow {
         return driver.screen();
     }
 
-    /** Asserts this window's current screen type */
+    /**
+     * Returns the current screen as the expected type.
+     *
+     * @throws AssertionError if the window has no screen or the screen has a different type
+     */
     public <T extends GuiScreen> T screen(Class<T> type) {
         GuiScreen screen = screen();
         if (!type.isInstance(screen)) throw new AssertionError(
@@ -69,7 +73,9 @@ public final class ClientWindow {
 
     /**
      * Resizes through the native event path and waits for this window's completed frame.
-     * Use framebuffer pixels for the main window and logical SDL units for a hosted window
+     * Use framebuffer pixels for the main window and logical SDL units for a hosted window.
+     *
+     * @throws IllegalArgumentException if either dimension is nonpositive
      */
     public CompletableFuture<Void> resize(int width, int height) {
         if (width <= 0 || height <= 0) throw new IllegalArgumentException("Window dimensions must be positive");
@@ -126,7 +132,9 @@ public final class ClientWindow {
      * {@link #click(int, ClientTarget)}.
      * The nonzero delta uses raw LWJGL wheel units, normally +120 for one upward notch and -120 for one downward notch.
      * The main window receives the exact signed value once, without splitting it into repeated events.
-     * Hosted windows receive SDL notches, subject to the host's wheel settings
+     * Hosted windows receive SDL notches, subject to the host's wheel settings.
+     *
+     * @throws IllegalArgumentException if the wheel delta is zero
      */
     public CompletableFuture<Void> scroll(int wheelDelta, ClientTarget target) {
         if (wheelDelta == 0) throw new IllegalArgumentException("Wheel delta must be nonzero");
@@ -153,6 +161,8 @@ public final class ClientWindow {
      * Each of the positive number of movement frames is rendered with the button held before its motion event.
      * Releases at the endpoint. A screen change, resize or handler failure aborts the gesture and clears input.
      * Test teardown also releases held input. Await completion before submitting another input operation.
+     *
+     * @throws IllegalArgumentException if the button is negative or the frame count is nonpositive
      */
     public CompletableFuture<Void> drag(int button, ClientTarget start, Function<ClientWindow, Point> end, int frames) {
         if (button < 0) throw new IllegalArgumentException("Mouse button must be nonnegative");

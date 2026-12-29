@@ -8,6 +8,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.Test;
 
+/** Checks cancellation and failure propagation for input scheduled on the client thread. */
 public class ClientTaskQueueTest {
 
     private final ClientTaskQueue queue = new ClientTaskQueue();
