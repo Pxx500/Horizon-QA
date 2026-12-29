@@ -22,6 +22,11 @@ Use `horizonqa.mode=ci`. The client defaults to the required normal world, auto-
 Dedicated servers filter client-only holders before loading. Integrated clients also execute common holders under their original IDs.
 See [Client tests](../guide/client-tests.md) for bootstrap, isolation and runtime prerequisites.
 
+## `horizonqa.client.worldCopy`
+
+The supervisor sets this flag for [`runClientTests --world-save`](../guide/client-tools.md#start-from-a-saved-world).
+It selects the copy staged for this launch ID, never a path to the original save. Do not set it directly.
+
 ## `horizonqa.client.sound`
 
 For manual laboratories, see the separate [lab audio profile](../guide/client-tests.md#audio-and-gameplay-settings).

@@ -25,7 +25,9 @@ The supervisor isolates game directories and classpath snapshots, bounds process
 Each report directory must be new.
 `--timeout-seconds` defaults to 600 and `--shutdown-seconds` to 20.
 
-After processes stop, game logs and crash reports are preserved under `diagnostics/`, and `game/` and `classpath/` are removed.
+When processes stop, the launcher saves logs, crash reports, screenshots and game-root `.log` and `.jfr` files under `diagnostics/` for each runtime.
+It then removes `game/`, `classpath/` and `scratch/` on success and failure. Use the target Gradle property `horizonQaScratchDir` for disposable pack copies.
+If exporting diagnostics fails, recover the original files from the affected runtime before removing it.
 Reports and `artifacts/` remain. Tests keep their own files with `helper.artifact(...)`.
 Use `--keep-runtime-files` only to inspect a specific failure. It retains the full game, often over 1 GB per run.
 Only the latest five completed launches for the same project and report parent are retained, including failures.
