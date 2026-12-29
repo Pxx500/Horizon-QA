@@ -85,6 +85,8 @@ The pack task owns materializing the pack, while HQA owns the report directory, 
 
 Use repeatable `--gradle-argument=-PusesMixinDebug=false` options for additional target build arguments. Each value remains one argument, without shell interpolation. Do not override client mode, selection, game directory, launch identity or report directory. The target build uses a private, single-use Gradle daemon so the supervisor never terminates a shared daemon.
 
+The supervisor passes `--no-problems-report` to each target Gradle invocation. This prevents concurrent builds from writing to the same Gradle HTML report. Horizon-QA still writes its JSON and JUnit reports in each run directory.
+
 ### Deadlines and process failures
 
 `--report-dir` must name a new directory. `--timeout-seconds` bounds the whole launch including Gradle preparation. `--shutdown-seconds` defaults to 20. On expiry the supervisor requests orderly shutdown with a marker and attempts a bounded thread dump of the identified client. After the grace period, it terminates only the wrapper and descendants observed as belonging to that invocation. This also covers a build that hangs before Minecraft starts. Missing or malformed reports, incomplete execution and forced termination produce launch code `2`.
@@ -97,6 +99,24 @@ If launch or preparation throws, `launchError` records the original exception. A
 
 The pinned Gradle runtime retries transient dependency repository failures up to five attempts, waiting 5, 10, 20 and 40 seconds between attempts. The repository's `gradle.properties` configures this for local builds and CI. Missing artifacts and authentication failures are not retried. This policy does not retry game scenarios or extend launcher deadlines.
 
+## Start from a saved world
+
+Pass `--world-save` to `runClientTests` to start the integrated server from a closed world instead of generating a flat one:
+
+```sh
+./gradlew -p scripts/client-tests runClientTests \
+    --client-task :examples:runClient --tests horizonqaexamples:BasicTests.simplePass --world-save "/path/to/My World"
+```
+
+Point to the directory containing `level.dat`, relative to `--project-root` or absolute. The equivalent launcher property is `-PhorizonQaWorldSave=<directory>`.
+Use a stable copy outside managed reports, without links, and a compatible game and mod set.
+Do not open or modify the source while it is being copied. The same option works with a pack task and its production JARs.
+
+The supervisor copies the entire save once per launch, before pack preparation. Minecraft opens only that copy.
+All selected tests share it, including changes made by earlier tests. Normal automated mob suppression still applies.
+The copy counts toward the launch deadline and follows [runtime cleanup and retention](#storage-and-retention).
+`launch-result.json` records the source as `worldSave`. A missing or unreadable copy fails the run instead of generating a new world.
+
 ## Fresh singleplayer world settings
 
 By default `runClientTests` creates a fresh creative flat scratch world with seed `0` and structures disabled. Override any of these for fresh world generation:
@@ -107,7 +127,7 @@ By default `runClientTests` creates a fresh creative flat scratch world with see
     --world-seed=1234567890123456789 --world-type=RWG --game-mode=survival --structures
 ```
 
-Use `--world-seed=<long>` (or `-PhorizonQaWorldSeed`), `--world-type=<WorldType>` (or `-PhorizonQaWorldType`, case-insensitive registered name such as `default` or `RWG`), `--game-mode=<creative|survival|adventure>` (or `-PhorizonQaGameMode`), and `--structures` / `--no-structures` (or `-PhorizonQaStructures=true|false`). Use `=` for negative seeds (for example `--world-seed=-42`). Explicit values are recorded in `launch-result.json`.
+Use `--world-seed=<long>` (or `-PhorizonQaWorldSeed`), `--world-type=<WorldType>` (or `-PhorizonQaWorldType`, case-insensitive registered name such as `default` or `RWG`), `--game-mode=<creative|survival|adventure>` (or `-PhorizonQaGameMode`), and `--structures` / `--no-structures` (or `-PhorizonQaStructures=true|false`). Use `=` for negative seeds (for example `--world-seed=-42`). Explicit values are recorded in `launch-result.json` and cannot be combined with `--world-save`.
 
 ## Isolated dedicated-server runs
 
@@ -170,7 +190,11 @@ If the server reports success but the launch exits with code 2, inspect `launch-
 
 ## Storage and retention
 
-The portable launcher removes `game/` and `classpath/` after its owned processes stop, for successful and failed launches alike. JSON/XML reports, `artifacts/`, launch logs and thread dumps remain. Game logs and crash reports are copied to `diagnostics/logs/` and `diagnostics/crash-reports/` before removal.
+Keep results in the report directory. JSON/XML reports, `artifacts/`, launch logs and thread dumps remain there when the launcher removes the runtime. After the owned processes stop, the launcher copies `game/logs/`, `game/crash-reports/`, `game/screenshots/` and top-level `game/*.log` and `game/*.jfr` files to `diagnostics/`. Each participant and the prepared client template have their own diagnostics beside their launch log.
+
+On success and failure, the launcher then deletes `game/`, `classpath/` and `scratch/` for each runtime, including saves and pack copies. Use the target Gradle property `horizonQaScratchDir` for disposable preparation files. For example, `new File(project.property('horizonQaScratchDir'), 'pack')` resolves inside that runtime's `scratch/`. Create the directory when needed. Other sibling directories are outside runtime cleanup.
+
+If a diagnostic export fails, the launcher preserves that runtime for recovery, continues cleanup for the other participants and reports a storage error. Only runs with completed storage handling enter the normal retention policy below.
 
 To keep a file written by a test, use [`helper.artifact(...)`](writing-tests.md#keeping-files-from-a-test). Don't use `--keep-runtime-files` for that. It retains the full game and classpath, often over 1 GB per run, and is meant for inspecting a specific failure. Don't set it permanently in scripts. `--no-keep-runtime-files` overrides a repository default.
 

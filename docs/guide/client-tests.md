@@ -210,7 +210,7 @@ Automated SDL clients default to `hidden`, which keeps the main window invisible
 
 The supervisor sets `horizonqa.client=true` and `horizonqa.mode=ci` on the client. A direct RFG launch needs a separate `--mcJvmArgs` for each property. An explicit void world, disabled autorun or shutdown, or global turbo other than 1 is rejected. An empty selection fails even with `allowNoTests=true`.
 
-After Forge finishes loading, the client starts a fresh, flat creative save named `horizonqa-<UUID>` with seed 0 under the `normal` world profile. Bootstrap works with custom menus and leaves registered dimensions on their ordinary startup path. The first test starts after the first world frame renders. Scenarios run serially in the same world, with cleanup before the next fixture. Direct launches retain the save. The [supervisor](client-tools.md#storage-and-retention) normally removes it.
+After Forge finishes loading, the client starts a fresh, flat creative save named `horizonqa-<UUID>` with seed 0 under the `normal` world profile. [World options](client-tools.md#fresh-singleplayer-world-settings) change these defaults, and [`--world-save`](client-tools.md#start-from-a-saved-world) loads an isolated copy of an existing save instead. Bootstrap works with custom menus and leaves registered dimensions on their ordinary startup path. The first test starts after the first world frame renders. Scenarios run serially in the same world, with cleanup before the next fixture. Direct launches retain the save. The [supervisor](client-tools.md#storage-and-retention) normally removes it.
 
 ### Display and controls
 

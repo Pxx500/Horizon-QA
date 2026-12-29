@@ -34,7 +34,7 @@ abstract class RunTests extends DefaultTask {
     abstract Property<String> getReportDir()
     @Optional @Input @Option(option = 'retained-runs', description = 'Completed runs to retain per report parent, default 5')
     abstract Property<String> getRetainedRuns()
-    @Optional @Input @Option(option = 'keep-runtime-files', description = 'Retain the full game directory and classpath to inspect a failure. Tests keep files with helper.artifact(...)')
+    @Optional @Input @Option(option = 'keep-runtime-files', description = 'Keep game, classpath and scratch files for debugging this run')
     abstract Property<Boolean> getKeepRuntimeFiles()
     @Input @Option(option = 'timeout-seconds', description = 'Deadline including build preparation')
     abstract Property<String> getTimeoutSeconds()
@@ -54,6 +54,7 @@ abstract class RunTests extends DefaultTask {
 
     protected List<String> participants() { [] }
     protected Map<String, String> freshWorldArguments(Map summary) { [:] }
+    protected Path worldSource(Path root, Path report) { null }
     protected String participantTask() { null }
     protected String participantPreparationTask() { null }
 
@@ -79,6 +80,8 @@ abstract class RunTests extends DefaultTask {
         boolean preserveGame = keepRuntimeFiles.getOrElse(Boolean.parseBoolean(keepDefault))
         String id = UUID.randomUUID().toString()
         File report = new File(reportDir.getOrElse(new File(root, 'build/horizonqa/' + id).path)).canonicalFile
+        Path source = worldSource(root.toPath(), report.toPath())
+        Path snapshot = report.toPath().resolve('scratch/world-' + id)
         Files.createDirectories(report.parentFile.toPath())
         Files.createDirectory(report.toPath())
         File log = new File(report, 'launch.log')
@@ -92,7 +95,7 @@ abstract class RunTests extends DefaultTask {
         Map<String, File> clientReports = [:]
         File coordination = null
         Process worker = null
-        boolean stopped = false
+        boolean storageComplete = false
         FileChannel preparationChannel = null
         FileLock preparationLock = null
         Exception launchFailure = null
@@ -126,6 +129,19 @@ abstract class RunTests extends DefaultTask {
             ]
             managedArguments.putAll(multiplayer)
             managedArguments.putAll(freshWorldArguments(summary))
+            if (source != null) {
+                summary.worldSave = source.toString()
+                if (!Files.isRegularFile(source.resolve('level.dat'), LinkOption.NOFOLLOW_LINKS))
+                    throw new GradleException('--world-save must contain level.dat: ' + source)
+                try {
+                    Files.createDirectory(snapshot.parent)
+                    RuntimeFiles.copyTree(source, snapshot, deadline)
+                } catch (java.util.concurrent.TimeoutException timeoutError) {
+                    summary.timedOut = true
+                    throw timeoutError
+                }
+                managedArguments['--mcJvmArgs=-Dhorizonqa.client.worldCopy'] = 'true'
+            }
             if (client.get() || !players.isEmpty()) managedArguments['--mcJvmArgs=-Dhorizonqa.turbo'] = '1'
             if (!client.get()) managedArguments['-PhorizonQaAcceptEula'] = 'true'
             if (horizonQaJar.isPresent()) managedArguments['-PhorizonQaJar'] = horizonQaJar.get()
@@ -232,6 +248,8 @@ abstract class RunTests extends DefaultTask {
                 terminate(owned, summary, 'shutdown')
             }
             if (!summary.timedOut && !summary.forcedTermination && summary.clientFailure == null) {
+                if (source != null && Files.exists(snapshot, LinkOption.NOFOLLOW_LINKS))
+                    throw new GradleException('Client did not consume the world copy. Check the HQA version and launch.log')
                 Process verification = new ProcessBuilder(pythonExecutable.get(), verificationScript.get(),
                     report.path, '--tests', tests.get(), '--selection-mode', selectionMode.get(),
                     '--launch-id', id, '--earliest', Double.toString(startedAt))
@@ -261,12 +279,11 @@ abstract class RunTests extends DefaultTask {
             try {
                 try {
                     terminate(owned, summary, 'cleanup')
-                    stopped = true
-                    if (!preserveGame) {
-                        releaseRunData(report)
-                        clientReports.values().each { releaseRunData(it) }
-                        if (preparedReport != null && preparedReport.isDirectory()) releaseRunData(preparedReport)
-                    }
+                    List<File> runtimes = [report]
+                    runtimes.addAll(clientReports.values())
+                    if (preparedReport != null && preparedReport.isDirectory()) runtimes.add(preparedReport)
+                    releaseRunData(runtimes, preserveGame)
+                    storageComplete = true
                 } catch (IOException storageFailure) {
                     summary.exitCode = 2
                     summary.storageError = storageFailure.toString()
@@ -283,7 +300,7 @@ abstract class RunTests extends DefaultTask {
                         }
                         new File(report, 'launch-result.json').setText(JsonOutput.prettyPrint(JsonOutput.toJson(summary)) + '\n', 'UTF-8')
                         logger.lifecycle('Test launch result: {}', JsonOutput.toJson(summary))
-                        if (stopped) {
+                        if (storageComplete) {
                             try { retainCompletedRuns(root, report, id, retained) }
                             catch (IOException storageFailure) {
                                 summary.exitCode = 2
@@ -335,10 +352,11 @@ abstract class RunTests extends DefaultTask {
         String role = client ? 'Client' : 'Server'
         List<String> command = [executable(javaHome.get(), 'java'), '-cp',
             new File(root, 'gradle/wrapper/gradle-wrapper.jar').path,
-            'org.gradle.wrapper.GradleWrapperMain', task, '--no-daemon', '--console=plain',
+            'org.gradle.wrapper.GradleWrapperMain', task, '--no-daemon', '--no-problems-report', '--console=plain',
             '--init-script', isolationScript.get(),
             "-PhorizonQa${role}Task=${task}".toString(),
             "-PhorizonQa${role}ReportDir=${report.path}".toString(),
+            "-PhorizonQaScratchDir=${new File(report, 'scratch').path}".toString(),
             "-PrunDir=${new File(report, 'game').path}".toString()]
         if (client) command.addAll(['--mcArgs=--width', '--mcArgs=1280', '--mcArgs=--height', '--mcArgs=720'])
         if (username != null) command.add("--username=${username}".toString())
@@ -348,29 +366,49 @@ abstract class RunTests extends DefaultTask {
             .redirectOutput(new File(report, 'launch.log')).start()
     }
 
-    protected void releaseRunData(File report) {
-        ['logs', 'crash-reports'].each { name ->
-            File source = new File(report, 'game/' + name)
-            if (Files.isDirectory(source.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-                Path destination = new File(report, 'diagnostics/' + name).toPath()
-                Files.walkFileTree(source.toPath(), new SimpleFileVisitor<Path>() {
-                    @Override
-                    FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attributes) {
-                        Files.createDirectories(destination.resolve(source.toPath().relativize(directory)))
-                        return FileVisitResult.CONTINUE
+    protected void releaseRunData(List<File> runtimes, boolean preserveGame) {
+        IOException failure = null
+        for (File report : runtimes) {
+            try {
+                Path root = report.toPath()
+                if (root.toRealPath() != root) throw new IOException('Runtime directory was redirected: ' + root)
+                saveDiagnostics(root)
+                if (!preserveGame) {
+                    for (String name : ['game', 'classpath', 'scratch']) {
+                        deleteRunChild(report, new File(report, name))
                     }
-
-                    @Override
-                    FileVisitResult visitFile(Path file, BasicFileAttributes attributes) {
-                        if (attributes.isRegularFile()) Files.copy(file,
-                            destination.resolve(source.toPath().relativize(file)), StandardCopyOption.REPLACE_EXISTING)
-                        return FileVisitResult.CONTINUE
-                    }
-                })
+                }
+            } catch (IOException error) {
+                // Preserve the source of a failed export and still clean the other participants
+                if (failure == null) failure = error
+                else failure.addSuppressed(error)
             }
         }
-        deleteRunChild(report, new File(report, 'game'))
-        deleteRunChild(report, new File(report, 'classpath'))
+        if (failure != null) throw failure
+    }
+
+    private static void saveDiagnostics(Path root) {
+        Path game = root.resolve('game')
+        if (Files.notExists(game, LinkOption.NOFOLLOW_LINKS)) return
+        Path output = root.resolve('diagnostics')
+        Files.walkFileTree(game, new SimpleFileVisitor<Path>() {
+            @Override
+            FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attributes) {
+                if (attributes.isOther()) throw new IOException('Unexpected linked directory: ' + directory)
+                if (directory.parent == game && !(directory.fileName.toString() in ['logs', 'crash-reports', 'screenshots']))
+                    return FileVisitResult.SKIP_SUBTREE
+                Files.createDirectory(output.resolve(game.relativize(directory)))
+                return FileVisitResult.CONTINUE
+            }
+
+            @Override
+            FileVisitResult visitFile(Path file, BasicFileAttributes attributes) {
+                String name = file.fileName.toString()
+                if (attributes.isRegularFile() && (file.parent != game || name.endsWith('.log') || name.endsWith('.jfr')))
+                    Files.copy(file, output.resolve(game.relativize(file)))
+                return FileVisitResult.CONTINUE
+            }
+        })
     }
 
     protected void retainCompletedRuns(File root, File report, String id, int retained) {
@@ -425,9 +463,15 @@ abstract class RunTests extends DefaultTask {
         Path path = child.toPath().toAbsolutePath().normalize()
         if (path.parent != parent.toPath().toAbsolutePath().normalize())
             throw new IOException('Refusing cleanup outside owned directory: ' + path)
-        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return
+        if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) return
         // walkFileTree does not follow symbolic links, including a link at the root
         Files.walkFileTree(path, new SimpleFileVisitor<Path>() {
+            @Override
+            FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attributes) {
+                if (attributes.isOther()) throw new IOException('Unexpected linked directory: ' + directory)
+                return FileVisitResult.CONTINUE
+            }
+
             @Override
             FileVisitResult visitFile(Path file, BasicFileAttributes attributes) {
                 Files.delete(file)
@@ -464,7 +508,7 @@ abstract class RunTests extends DefaultTask {
         parsed.option('P').values.each { argument ->
             String name = '-P' + argument.split('=', 2)[0]
             if (managed.containsKey(name) || name in ['-PhorizonQaClientTask', '-PhorizonQaClientReportDir',
-                '-PhorizonQaClientLaunchFile',
+                '-PhorizonQaClientLaunchFile', '-PhorizonQaScratchDir',
                 '-PhorizonQaServerTask', '-PhorizonQaServerReportDir', '-PhorizonQaAcceptEula'])
                 throw new GradleException('The launcher manages ' + name)
         }
@@ -632,7 +676,7 @@ class PreparedClientLaunch {
 
     private ProcessBuilder buildLaunch(File report, String name, Map<String, String> properties) {
         Path instance = report.toPath().resolve('game')
-        copyGame(instance)
+        RuntimeFiles.copyTree(game, instance)
         List<String> args = new ArrayList<>(gameArguments)
         replaceValue(args, '--gameDir', instance.toString())
         replaceValue(args, '--username', name)
@@ -648,26 +692,6 @@ class PreparedClientLaunch {
             .redirectOutput(new File(report, 'launch.log'))
     }
 
-    private void copyGame(Path instance) {
-        Path source = game
-        Files.walkFileTree(source, new SimpleFileVisitor<Path>() {
-            @Override
-            FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attributes) {
-                Files.createDirectory(instance.resolve(source.relativize(directory)))
-                return FileVisitResult.CONTINUE
-            }
-
-            @Override
-            FileVisitResult visitFile(Path file, BasicFileAttributes attributes) {
-                if (Thread.currentThread().isInterrupted()) return FileVisitResult.TERMINATE
-                if (!attributes.isRegularFile())
-                    throw new IOException('Prepared game contains a non-regular file: ' + file)
-                Files.copy(file, instance.resolve(source.relativize(file)))
-                return FileVisitResult.CONTINUE
-            }
-        })
-    }
-
     private static String replaceValue(List<String> args, String key, String value) {
         int index = args.indexOf(key)
         if (index < 0 || index == args.size() - 1 || index != args.lastIndexOf(key))
@@ -678,6 +702,36 @@ class PreparedClientLaunch {
     private static String quoteJavaArgument(String value) {
         '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
             .replace('\r', '\\r').replace('\t', '\\t').replace('\f', '\\f') + '"'
+    }
+}
+
+class RuntimeFiles {
+    static void copyTree(Path source, Path destination, Long deadline = null) {
+        Files.walkFileTree(source, new SimpleFileVisitor<Path>() {
+            private void checkCopy(Path path) {
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException('Interrupted copying ' + path)
+                if (deadline != null && System.nanoTime() >= deadline)
+                    throw new java.util.concurrent.TimeoutException('Timed out copying ' + path)
+            }
+
+            @Override
+            FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attributes) {
+                checkCopy(directory)
+                if (attributes.isOther() || directory.toRealPath() != directory)
+                    throw new IOException('Refusing to copy linked directory: ' + directory)
+                Files.createDirectory(destination.resolve(source.relativize(directory)))
+                return FileVisitResult.CONTINUE
+            }
+
+            @Override
+            FileVisitResult visitFile(Path file, BasicFileAttributes attributes) {
+                checkCopy(file)
+                if (!attributes.isRegularFile())
+                    throw new IOException('Refusing to copy non-regular file: ' + file)
+                Files.copy(file, destination.resolve(source.relativize(file)), LinkOption.NOFOLLOW_LINKS)
+                return FileVisitResult.CONTINUE
+            }
+        })
     }
 }
 
@@ -724,6 +778,28 @@ abstract class RunClientTests extends RunTests {
             summary.structures = enabled
         }
         return args
+    }
+
+    @Optional @Input @Option(option = 'world-save', description = 'Copy a closed Minecraft save into this client run')
+    abstract Property<String> getWorldSave()
+
+    @Override
+    protected Path worldSource(Path root, Path report) {
+        if (!worldSave.isPresent()) return null
+        if (worldSeed.isPresent() || worldType.isPresent() || gameMode.isPresent() || structures.isPresent())
+            throw new GradleException('Fresh world options (--world-seed, --world-type, --game-mode, --structures) cannot be combined with --world-save')
+        if (!worldSave.get().trim()) throw new GradleException('--world-save requires a directory')
+        Path source = root.resolve(worldSave.get()).toRealPath()
+        // Check the existing ancestor before creating anything, including through directory junctions
+        Path ancestor = report
+        while (Files.notExists(ancestor)) ancestor = ancestor.parent
+        if (ancestor.toRealPath().startsWith(source))
+            throw new GradleException('Choose a save directory separate from the report directory')
+        for (Path parent = source; parent != null; parent = parent.parent) {
+            if (Files.exists(parent.resolve('.horizonqa-run.json')))
+                throw new GradleException('Move the source save outside managed runs before using --world-save')
+        }
+        return source
     }
 
     @Override
@@ -795,6 +871,7 @@ tasks.withType(RunTests).configureEach {
 
 tasks.register('runClientTests', RunClientTests) {
     client.set(true)
+    worldSave.convention(providers.gradleProperty('horizonQaWorldSave'))
     worldSeed.convention(providers.gradleProperty('horizonQaWorldSeed'))
     worldType.convention(providers.gradleProperty('horizonQaWorldType'))
     gameMode.convention(providers.gradleProperty('horizonQaGameMode'))

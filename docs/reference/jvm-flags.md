@@ -195,7 +195,7 @@ Configure the newly created singleplayer scratch world for an automatic client l
 
 ## `horizonqa.client.worldCopy`
 
-Set by `hqa-live.py start --client --world-save`. It selects the copy staged for that launch ID, never a path to the original save. It cannot be combined with the fresh world properties. Do not set it directly.
+Set by [`runClientTests --world-save`](../guide/client-tools.md#start-from-a-saved-world) and `hqa-live.py start --client --world-save`. It selects the copy staged for that launch ID, never a path to the original save. It cannot be combined with the fresh world properties. Do not set it directly.
 
 ## `horizonqa.client.window`
 
