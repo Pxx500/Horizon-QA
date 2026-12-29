@@ -61,6 +61,7 @@ abstract class RunTests extends DefaultTask {
         if (!client.get() && !acceptEula.get())
             throw new GradleException('Server tests require --accept-eula after accepting https://www.minecraft.net/eula')
         List<String> players = participants()
+        String host = client.get() && !players.isEmpty() ? players.first() : null
         String preparationTask = participantPreparationTask()
         long timeout = positiveSeconds(timeoutSeconds.get())
         long grace = positiveSeconds(shutdownSeconds.get())
@@ -87,6 +88,7 @@ abstract class RunTests extends DefaultTask {
             reportDir: report.path, gameDir: new File(report, 'game').path, launchId: id,
             statusFile: status.path, launchLog: log.path]
         Map<Long, ProcessHandle> owned = [:]
+        if (host != null) summary.lanHost = host
         Map<String, Process> clients = [:]
         Map<String, File> clientReports = [:]
         File coordination = null
@@ -100,13 +102,19 @@ abstract class RunTests extends DefaultTask {
             Map<String, String> multiplayer = [:]
             if (!players.isEmpty()) {
                 coordination = Files.createDirectory(new File(report, 'multiplayer').toPath()).toFile()
+                if (host != null) {
+                    new ServerSocket(0, 1, InetAddress.getByName('127.0.0.1')).withCloseable { socket ->
+                        new File(coordination, 'port').setText(socket.localPort.toString(), 'UTF-8')
+                    }
+                }
                 multiplayer['--mcJvmArgs=-Dhorizonqa.multiplayer.dir'] = coordination.path
                 multiplayer['--mcJvmArgs=-Dhorizonqa.multiplayer.players'] = players.join(',')
-                multiplayer['--mcJvmArgs=-Dhorizonqa.multiplayer.client'] = ''
+                multiplayer['--mcJvmArgs=-Dhorizonqa.multiplayer.client'] = host ?: ''
                 File participantReports = Files.createDirectory(new File(report, 'clients').toPath()).toFile()
                 players.each { name ->
                     Files.createDirectory(new File(coordination, 'player-' + name).toPath())
-                    clientReports[name] = Files.createDirectory(new File(participantReports, 'player-' + name).toPath()).toFile()
+                    if (name != host)
+                        clientReports[name] = Files.createDirectory(new File(participantReports, 'player-' + name).toPath()).toFile()
                 }
             }
             Map<String, String> managedArguments = [
@@ -155,7 +163,7 @@ abstract class RunTests extends DefaultTask {
                 summary.timedOut = true
                 throw new GradleException('Timed out waiting for client build preparation: ' + root)
             }
-            worker = startRuntime(root, report, runtimeTask.get(), client.get(), managedArguments, null)
+            worker = startRuntime(root, report, host == null ? runtimeTask.get() : participantTask(), client.get(), managedArguments, host)
             owned.put(worker.pid(), worker.toHandle())
             File stop = coordination == null ? null : new File(coordination, 'stop')
             def running = {
@@ -194,7 +202,7 @@ abstract class RunTests extends DefaultTask {
                         def plan = PreparedClientLaunch.read(preparedReport.toPath().resolve('game'), descriptor)
                         Map<String, ProcessBuilder> launches = plan.prepareClients(clientReports, managedArguments, running)
                         if (launches != null) {
-                            for (String name : players) {
+                            for (String name : clientReports.keySet()) {
                                 if (!running()) break
                                 Process participant = launches[name].start()
                                 clients[name] = participant
@@ -205,7 +213,7 @@ abstract class RunTests extends DefaultTask {
                 }
             } else if (coordination != null && preparedReport == null) {
                 File previousReport = report
-                for (String name : players) {
+                for (String name : clientReports.keySet()) {
                     if (!waitForSnapshot(previousReport, owned, running)) break
                     File clientReport = clientReports[name]
                     Process participant = startRuntime(root, clientReport, participantTask(), true,
@@ -259,7 +267,7 @@ abstract class RunTests extends DefaultTask {
                     if (failedClient != null) {
                         summary.clientFailure = failedClient.key + ' exited with code ' + failedClient.value.exitValue()
                     }
-                    summary.exitCode = summary.processExitCode == expectedWorkerExit && clients.size() == players.size()
+                    summary.exitCode = summary.processExitCode == expectedWorkerExit && clients.size() == clientReports.size()
                         && failedClient == null ? verifiedExit : 2
                 }
             }
@@ -761,9 +769,10 @@ abstract class RunServerTests extends RunTests {
 }
 
 abstract class RunMultiplayerTests extends RunTests {
-    @Override
-    @Option(option = 'server-task', description = 'Target RFG dedicated server task')
-    abstract Property<String> getRuntimeTask()
+    @Input @Option(option = 'lan', description = 'Host on the first client using a loopback-only integrated server')
+    abstract Property<Boolean> getLan()
+    @Optional @Input @Option(option = 'server-task', description = 'Target RFG dedicated server task')
+    abstract Property<String> getServerTask()
     @Optional @Input @Option(option = 'client-task', description = 'Target RFG task for each participant')
     abstract Property<String> getPlayerTask()
     @Optional @Input @Option(option = 'prepare-client-task', description = 'Target task that exports a reusable client launch')
@@ -776,7 +785,7 @@ abstract class RunMultiplayerTests extends RunTests {
 
     @Override
     protected String participantPreparationTask() {
-        if (prepareClientTask.isPresent() && playerTask.isPresent())
+        if (!lan.get() && prepareClientTask.isPresent() && playerTask.isPresent())
             throw new GradleException('Choose either --prepare-client-task or --client-task')
         prepareClientTask.orNull
     }
@@ -788,6 +797,8 @@ abstract class RunMultiplayerTests extends RunTests {
             names.collect { it.toLowerCase(Locale.ROOT) }.toSet().size() != names.size()) {
             throw new GradleException('Multiplayer requires distinct Minecraft usernames')
         }
+        if (lan.get() && (names.size() < 2 || serverTask.isPresent()))
+            throw new GradleException('--lan requires a host and at least one guest and cannot use --server-task')
         return names
     }
 }
@@ -829,7 +840,8 @@ tasks.register('runServerTests', RunServerTests) {
 }
 
 tasks.register('runMultiplayerTests', RunMultiplayerTests) {
-    client.set(false)
-    runtimeTask.convention(':examples:runServer')
+    lan.convention(false)
+    client.set(lan)
+    runtimeTask.convention(serverTask.orElse(':examples:runServer'))
     playerNames.convention('Alice,Bob')
 }

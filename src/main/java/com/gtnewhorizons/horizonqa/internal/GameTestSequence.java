@@ -12,11 +12,12 @@ import java.util.function.Supplier;
 
 import com.gtnewhorizons.horizonqa.HorizonQAProperties;
 import com.gtnewhorizons.horizonqa.api.MultiplayerScenario;
+import com.gtnewhorizons.horizonqa.api.ServerSteps;
 import com.gtnewhorizons.horizonqa.api.event.SequenceStepFinished;
 import com.gtnewhorizons.horizonqa.api.event.SequenceStepStarted;
 import com.gtnewhorizons.horizonqa.report.StepResult;
 
-public class GameTestSequence {
+public class GameTestSequence implements ServerSteps {
 
     private final GameTestInstance instance;
     private final Deque<SequenceStep> pendingSteps = new ArrayDeque<>();
@@ -31,6 +32,7 @@ public class GameTestSequence {
         this.instance = instance;
     }
 
+    @Override
     public GameTestSequence thenIdle(int ticks) {
         return thenIdle(null, ticks);
     }
@@ -65,6 +67,7 @@ public class GameTestSequence {
         return thenExecuteAtEnd(action);
     }
 
+    @Override
     public GameTestSequence thenExecute(String label, Runnable action) {
         return thenExecuteAtEnd(label, action);
     }
@@ -196,6 +199,7 @@ public class GameTestSequence {
         return thenWaitUntilAtEnd(maxTicks, condition);
     }
 
+    @Override
     public GameTestSequence thenWaitUntil(String label, int maxTicks, Runnable condition) {
         return thenWaitUntilAtEnd(label, maxTicks, condition);
     }
@@ -205,6 +209,7 @@ public class GameTestSequence {
      * The budget counts simulated server ticks. Only this running step requests acceleration.
      * Callbacks must observe server state without submitting client work
      */
+    @Override
     public GameTestSequence thenWaitUntilAccelerated(String label, int maxTicks, int multiplier, Runnable condition) {
         if (multiplier < 1 || multiplier > HorizonQAProperties.MAX_TURBO_MULTIPLIER) {
             throw new IllegalArgumentException("Tick multiplier must be between 1 and 100");

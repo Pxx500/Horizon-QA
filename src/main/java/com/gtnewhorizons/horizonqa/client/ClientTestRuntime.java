@@ -16,6 +16,7 @@ import net.minecraft.client.audio.SoundCategory;
 import net.minecraft.client.gui.GuiMainMenu;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.network.NetworkManager;
+import net.minecraft.server.integrated.IntegratedServer;
 import net.minecraft.world.WorldSettings;
 import net.minecraft.world.WorldType;
 
@@ -47,6 +48,7 @@ public final class ClientTestRuntime {
     // Client-thread diagnostic state, released after client cleanup has drained
     private static NetworkManager startupConnection;
     private final Runnable startTests;
+    private final MultiplayerClientRuntime lanHost = MultiplayerFiles.lanHost() ? new MultiplayerClientRuntime() : null;
     private final File stopRequest = new File(
         HorizonQAProperties.junitReportFile()
             .getAbsoluteFile()
@@ -164,6 +166,13 @@ public final class ClientTestRuntime {
         if (HorizonQAProperties.clientAutomationEnabled() && finished == null && stopRequest.isFile()) {
             failClient("CLIENT_DEADLINE", "External wall-clock deadline exceeded");
         }
+        if (lanHost != null && finished == null
+            && MultiplayerFiles.directory()
+                .resolve("stop")
+                .toFile()
+                .isFile()) {
+            failClient("LAN_STOPPED", "Launcher stopped the multiplayer session");
+        }
         if (finished == null && ready && mc.theWorld == null) {
             if (!HorizonQAProperties.manualSessionId()
                 .isEmpty()) {
@@ -198,6 +207,7 @@ public final class ClientTestRuntime {
         if (!ready && System.nanoTime() - started > TimeUnit.SECONDS.toNanos(120)) {
             failStartup("Integrated client/player did not become ready within 120 seconds");
         }
+        if (lanHost != null && ready) lanHost.dispatch();
         ClientSession.tick(ClientTaskQueue.Phase.END);
     }
 
@@ -386,8 +396,14 @@ public final class ClientTestRuntime {
         if (event.phase == TickEvent.Phase.END && ready && !startedTests && finished == null) {
             startedTests = true;
             try {
-                startTests.run();
+                if (lanHost != null) shareWorld();
+                else startTests.run();
             } catch (RuntimeException | Error failure) {
+                if (lanHost != null) {
+                    FatalErrors.rethrow(failure);
+                    failClient("LAN_STARTUP", ExceptionUtils.getStackTrace(failure));
+                    return;
+                }
                 if (HorizonQAProperties.manualSessionId()
                     .isEmpty()) throw failure;
                 failClient("MANUAL_SETUP", ExceptionUtils.getStackTrace(failure));
@@ -395,7 +411,27 @@ public final class ClientTestRuntime {
         }
     }
 
+    private static void shareWorld() {
+        IntegratedServer server = Minecraft.getMinecraft()
+            .getIntegratedServer();
+        if (!MultiplayerFiles.players()
+            .get(0)
+            .equals(server.getServerOwner()))
+            throw new IllegalStateException("Unexpected LAN owner: " + server.getServerOwner());
+        server.setOnlineMode(false);
+        String port = server.shareToLAN(WorldSettings.GameType.CREATIVE, false);
+        if (!Integer.toString(MultiplayerFiles.port())
+            .equals(port) || !server.getPublic())
+            throw new IllegalStateException("Could not share the test world on port " + MultiplayerFiles.port());
+        HorizonQAMod.LOG.info("LAN host {} listening on 127.0.0.1:{}", server.getServerOwner(), port);
+        MultiplayerFiles.publish(
+            MultiplayerFiles.participant()
+                .resolve("ready"),
+            true);
+    }
+
     public synchronized void finish(RunResult result) {
+        if (lanHost != null) MultiplayerFiles.requestStop();
         if (finished == null) finished = result;
         running = false;
     }
