@@ -1,6 +1,10 @@
 package com.gtnewhorizons.horizonqa.client;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -221,7 +225,20 @@ public final class ClientTestRuntime {
         }
         String save = "horizonqa-" + UUID.randomUUID();
         File directory = new File(mc.mcDataDir, "saves/" + save);
-        if (directory.exists()) {
+        boolean imported = !manual && Boolean.getBoolean("horizonqa.client.worldCopy");
+        if (imported) {
+            try {
+                installWorldCopy(mc, directory.toPath());
+                if (mc.getSaveLoader()
+                    .getWorldInfo(save) == null) {
+                    failStartup("Cannot read the copied world: " + directory);
+                    return;
+                }
+            } catch (IOException | RuntimeException failure) {
+                failStartup("Cannot open the copied world: " + failure);
+                return;
+            }
+        } else if (directory.exists()) {
             failStartup("Scratch save unexpectedly exists: " + directory);
             return;
         }
@@ -231,10 +248,32 @@ public final class ClientTestRuntime {
             mc.gameSettings.guiScale = 1;
         }
         HorizonQAMod.LOG.info("CLIENT_TEST scratchWorld={}", directory.getAbsolutePath());
+        ScratchWorldMobs.INSTANCE.register(directory);
+        if (imported) {
+            mc.launchIntegratedServer(save, save, null);
+            return;
+        }
         WorldSettings settings = new WorldSettings(0L, WorldSettings.GameType.CREATIVE, false, false, WorldType.FLAT);
         settings.enableCommands();
-        ScratchWorldMobs.INSTANCE.register(directory);
         mc.launchIntegratedServer(save, save, settings);
+    }
+
+    private static void installWorldCopy(Minecraft mc, Path destination) throws IOException {
+        UUID launch = UUID.fromString(HorizonQAProperties.LAUNCH_ID);
+        Path game = mc.mcDataDir.toPath()
+            .toRealPath();
+        Path snapshot = game.resolveSibling("scratch/world-" + launch);
+        if (!Files.isDirectory(snapshot, LinkOption.NOFOLLOW_LINKS)
+            || !Files.isRegularFile(snapshot.resolve("level.dat"), LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("Missing world copy for launch " + launch);
+        }
+        Files.createDirectories(destination.getParent());
+        if (!destination.getParent()
+            .toRealPath()
+            .equals(game.resolve("saves"))) {
+            throw new IOException("Expected an isolated saves directory under " + game);
+        }
+        Files.move(snapshot, destination);
     }
 
     private void updateProgressTitle() {
