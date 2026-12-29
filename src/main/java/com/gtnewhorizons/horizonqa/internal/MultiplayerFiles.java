@@ -32,11 +32,15 @@ public final class MultiplayerFiles {
     private MultiplayerFiles() {}
 
     public static boolean server() {
-        return !DIRECTORY.isEmpty() && CLIENT.isEmpty();
+        return !DIRECTORY.isEmpty() && (CLIENT.isEmpty() || lanHost());
     }
 
     public static boolean client() {
         return !DIRECTORY.isEmpty() && !CLIENT.isEmpty();
+    }
+
+    public static boolean lanHost() {
+        return client() && Boolean.getBoolean("horizonqa.client");
     }
 
     public static Path directory() {
@@ -179,6 +183,10 @@ public final class MultiplayerFiles {
 
     public static final class Request {
 
+        // Control requests cannot collide with namespaced action IDs
+        public static final String DISCONNECT = "disconnect";
+        public static final String RECONNECT = "reconnect";
+
         public final String id;
         public final String action;
         public final String argument;
@@ -231,6 +239,10 @@ public final class MultiplayerFiles {
                 case ASSUMPTION -> cause.getMessage();
                 default -> ExceptionUtils.getStackTrace(cause);
             };
+        }
+
+        boolean succeeded() {
+            return outcome == Outcome.SUCCESS;
         }
 
         void complete(CompletableFuture<Void> result, String player, String action) {

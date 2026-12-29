@@ -42,12 +42,39 @@ A `ClientTarget` resolver receives the window currently being observed and runs 
 | `capture(checkpoint)` | Wait for a rendered PNG checkpoint to be written |
 | `resizeWindow(width, height)` | Resize the existing OS window, await normal game resize handling and a rendered frame |
 | `client(label, action)`, `server(label, action)` | Run a custom action once on the indicated thread |
+| `serverSteps(register)` | Register a reusable group of server steps on the current sequence before continuing the scenario |
 | `waitTicks(n)` | Delay the next step by a positive number of integrated-server ticks. Accepts `step(label)` and rejects `withinTicks(n)` |
 | `awaitClient(label, assertion)`, `awaitServer(label, assertion)` | Retry assertions on the indicated thread. `awaitServer` also accepts a true/false condition. `awaitClient` ignores a returned value, so its callback must assert |
 | `awaitServerAccelerated(label, multiplier, assertion)` | Retry server assertions while requesting accelerated full server ticks |
 | `async(label, action)`, `awaitAsync(label, assertion)` | Await custom asynchronous work once, or retry it after an assertion failure or a `false` result |
 | `afterTest(cleanup)` | Register client cleanup when this step executes |
 | `succeed()` | Append the success step and finish authoring |
+
+### Sharing server checks with a dedicated test
+
+Put the shared operations in a method that accepts `com.gtnewhorizons.horizonqa.api.ServerSteps`.
+It supports `thenExecute(label, action)`, `thenIdle(ticks)`, `thenWaitUntil(label, maxTicks, assertion)` and
+`thenWaitUntilAccelerated(label, maxTicks, multiplier, assertion)`. The actions and assertions run at server END.
+Waits use their own explicit budgets in simulated ticks. A multiplier from 1 to 100 requests accelerated ticks in CI.
+
+```java
+// Dedicated test
+var sequence = helper.startSequence();
+fillChest(helper, sequence);
+sequence.thenSucceed();
+
+// Integrated client test
+ClientTest.scenario(helper)
+    .serverSteps(steps -> fillChest(helper, steps))
+    .capture("after-chest-insert")
+    .succeed();
+```
+
+The registration callback runs immediately while building the scenario. Register steps inside it and leave completion
+to the calling test. Finish any pending drag or step options first. Calling `helper.startSequence()` again fails.
+See `HelperApiTests.chestInsertAndAssert` and `InventoryClientTests.captureAfterChestInsert` in the examples.
+
+### Step options
 
 | Step option | Contract |
 | --- | --- |
@@ -94,7 +121,7 @@ Use `ClientTest` for the session and `client.mainWindow()` for gestures. Return 
 
 Return asynchronous operations from the callback so that the scenario waits for them before the next step.
 
-## Dedicated server multiplayer
+## Multiplayer scenarios
 
 Import `MultiplayerTest` and `MultiplayerScenario` from `com.gtnewhorizons.horizonqa.api`. Register `com.gtnewhorizons.horizonqa.api.client.MultiplayerClient` handlers on the client only. See the [two-player walkthrough](../guide/multiplayer.md).
 
@@ -125,7 +152,7 @@ Client actions preserve the same verdicts as server steps, including when a comp
 
 Use `server(label, action)` for fixture setup and `awaitServer(label, assertion)` for checks on the server. Each scenario positions its own players. Register restoration of positions, rotations and inventory before changing them. The scenario registers cleanup for the participating clients.
 
-The server withdraws unread actions as soon as the sequence ends, including on timeout, before any asynchronous cleanup starts. A client that has already claimed an action closes its operation queue and waits for both the returned stage and session teardown before acknowledging cleanup. Return a stage that covers all of the work. An outstanding stage or missing acknowledgement after 200 server ticks aborts the run before the next case.
+The server withdraws unread actions as soon as the sequence ends, including on timeout, before any asynchronous cleanup starts. A client that has already claimed an action closes its operation queue and waits for both the returned stage and session teardown before acknowledging cleanup. Return a stage that covers all of the work. An outstanding stage or missing acknowledgement after 500 server ticks aborts the run before the next case.
 
 For a failed or timed-out case, inspect JUnit output for each player's last screen, action, pending request and final capture path when a frame is available.
 
@@ -146,6 +173,23 @@ scenario.sameTick(
 Each action takes a distinct player, a registered action ID and a string argument. The optional fourth argument asserts that a packet of that type was processed for that player during the release tick. The step has a 100-server-tick budget. Return from the callback or complete its stage as soon as the input has been sent. Waiting for the server to acknowledge it inside the action would deadlock the barrier. Use a subsequent `await` or `awaitServer` for the resulting state.
 
 Each client sends start and end markers on its gameplay connection. The server holds ordinary inbound packets at each start marker until all end markers arrive. File replies alone cannot release the queues. At the next tick start it releases all participating queues and checks that every end marker was reached by tick end. The order of players within that tick is unspecified. Priority traffic such as keep-alives continues while waiting. A failure, timeout or disconnect releases the queues and fails the step. The same mechanism runs in [CI and live multiplayer](../guide/live-testing.md#live-multiplayer).
+
+### Leaving and rejoining
+
+`disconnect(player)` closes the client's current action session, leaves its process at the main menu and waits for the server to remove the player. `reconnect(player)` waits for the same client to log in and render its new world. The default budgets are 100 and 400 server ticks respectively. Use `reconnect(player, ticks)` for a different login budget. The LAN host must remain connected.
+
+```java
+EntityPlayerMP guest = scenario.client(1);
+scenario.disconnect(guest)
+    .server("advance progress", () -> advanceProgress(scenario.client(0)))
+    .reconnect(guest)
+    .server("verify returning player", () -> checkProgress(scenario.client(1)))
+    .succeed();
+```
+
+Scheduled client actions identify players by name, so `act(guest, ...)` still targets the returning client. Server code needs the new entity. Resolve it inside a callback after the reconnect, as shown above. A lookup while the player is offline fails. Cleanup reconnects guests left offline before the next case. Unexpected disconnects still fail the run.
+
+For custom asynchronous steps, `MultiplayerTest.disconnect(name)` and `MultiplayerTest.reconnect(name)` return stages with the same completion conditions.
 
 ### Asynchronous steps
 

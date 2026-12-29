@@ -1,6 +1,6 @@
 ---
 title: Multiplayer tests
-description: Verify synchronization between two Minecraft clients on a dedicated server and identify which side failed.
+description: Verify synchronization between two Minecraft clients and identify which side failed.
 ---
 
 # Multiplayer tests
@@ -21,6 +21,8 @@ Use an HQA checkout with the [portable tool prerequisites](client-tools.md#launc
 
 The launcher starts Alice and Bob in separate game directories. After both clients render the world, the server starts the test. Expect one passed case and `exitCode` of `0` in `launch-result.json`. The same test on an ordinary server intentionally skips because no supervised players are available.
 
+To run a scenario in a client's integrated server instead, use [`--lan`](client-tools.md#share-a-clients-world). The first player hosts the world and the others join it over loopback. `MultiplayerChestTests.guestRejoinsAfterHostProgress` works in both modes. It shows a guest [leaving and rejoining](../reference/client-api.md#leaving-and-rejoining) while the other player changes the chest.
+
 ## Adapt the scenario to your mod
 
 1. **Declare the test in a common holder.** [MultiplayerChestTests](https://github.com/GTNewHorizons/Horizon-QA/blob/master/examples/src/main/java/com/gtnewhorizons/horizonqa/examples/tests/MultiplayerChestTests.java) checks `MultiplayerTest.isEnabled()` with `helper.assumeTrue`, then starts `MultiplayerTest.scenario(helper)`. The dedicated server must be able to load this class.
@@ -37,7 +39,7 @@ scenario.act(writer, DEPOSIT_APPLE)
     .succeed();
 ```
 
-If the server check fails, inspect the writer action and inventory. If only the reader check fails, inspect synchronization and the reader's view. See the [multiplayer API](../reference/client-api.md#dedicated-server-multiplayer) for action arguments, deadlines and asynchronous checks.
+If the server check fails, inspect the writer action and inventory. If only the reader check fails, inspect synchronization and the reader's view. See the [multiplayer API](../reference/client-api.md#multiplayer-scenarios) for action arguments, deadlines and asynchronous checks.
 
 ## Diagnose the launch
 

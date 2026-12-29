@@ -78,6 +78,48 @@ public class ScenarioRegistrationTest {
     }
 
     @Test
+    public void sharedServerStepsKeepTheScenarioOrderAndLeaveCompletionToTheCaller() {
+        var definition = new GameTestDefinition("test:shared", null, "", 200, "", true, 0);
+        var helper = new GameTestHelper(new GameTestInstance(definition, 0, 0, 0), null, 0, 0, 0);
+        var sequence = (SequenceRunner) helper.startSequence();
+        var scenario = new ClientScenario(helper, sequence, new ClientTest(helper));
+
+        scenario.step("before");
+        assertThrows(IllegalStateException.class, () -> scenario.serverSteps(steps -> {}));
+        scenario.server("setup", () -> {})
+            .serverSteps(
+                steps -> steps.thenExecute("start", () -> {})
+                    .thenIdle(3)
+                    .thenWaitUntilAccelerated("ready", 40, 10, () -> {}))
+            .capture("after")
+            .succeed();
+
+        var steps = sequence.stepResults();
+        assertEquals(6, steps.size());
+        assertEquals(
+            "before",
+            steps.get(0)
+                .label());
+        assertEquals(
+            "start",
+            steps.get(1)
+                .label());
+        assertEquals(
+            "IDLE",
+            steps.get(2)
+                .kind());
+        assertEquals(
+            "ready",
+            steps.get(3)
+                .label());
+        assertEquals(
+            "CAPTURE",
+            steps.get(4)
+                .operation());
+        assertThrows(IllegalStateException.class, () -> scenario.serverSteps(s -> {}));
+    }
+
+    @Test
     public void unfinishedDragCannotBeSkipped() throws Exception {
         GameTestDefinition definition = new GameTestDefinition(
             "test:drag",

@@ -25,9 +25,10 @@ import com.gtnewhorizons.horizonqa.internal.SequenceRunner;
  * <p>
  * Horizon-QA provides the only implementation. Do not implement this interface: new steps may be added to it.
  */
-public interface GameTestSequence {
+public interface GameTestSequence extends ServerSteps {
 
     /** Waits a nonnegative number of ticks before the next step. */
+    @Override
     default GameTestSequence thenIdle(int ticks) {
         return thenIdle(null, ticks);
     }
@@ -40,6 +41,7 @@ public interface GameTestSequence {
         return thenExecuteAtEnd(action);
     }
 
+    @Override
     default GameTestSequence thenExecute(String label, Runnable action) {
         return thenExecuteAtEnd(label, action);
     }
@@ -97,6 +99,7 @@ public interface GameTestSequence {
         return thenWaitUntilAtEnd(maxTicks, condition);
     }
 
+    @Override
     default GameTestSequence thenWaitUntil(String label, int maxTicks, Runnable condition) {
         return thenWaitUntilAtEnd(label, maxTicks, condition);
     }
@@ -169,6 +172,7 @@ public interface GameTestSequence {
      *
      * @throws IllegalArgumentException if the multiplier is not between 1 and 100
      */
+    @Override
     GameTestSequence thenWaitUntilAccelerated(String label, int maxTicks, int multiplier, Runnable condition);
 
     default GameTestSequence thenWaitUntilAccelerated(String label, int maxTicks, int multiplier,

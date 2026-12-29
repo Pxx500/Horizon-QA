@@ -41,6 +41,10 @@ public final class MultiplayerClientRuntime {
     private final Path previousReady = MultiplayerFiles.previousParticipantReady();
     private int loginAttempts;
     private NetworkManager playConnection;
+    private boolean offline;
+    private Request reconnecting;
+    private Request leaving;
+    private CompletableFuture<Void> closing;
     private final MultiplayerFiles.Inbox inbox = new MultiplayerFiles.Inbox(directory);
     private ClientTest session;
     private String lastAction;
@@ -76,6 +80,10 @@ public final class MultiplayerClientRuntime {
                 .exitJava(failure == null ? 0 : 2, false);
             return;
         }
+        if (offline) {
+            dispatch();
+            return;
+        }
         if (loginAttempts > 0 && mc.currentScreen instanceof GuiDisconnected) {
             String reason = ((GuiDisconnectedAccessor) mc.currentScreen).horizonqa$getDisconnectReason()
                 .getUnformattedText();
@@ -105,8 +113,29 @@ public final class MultiplayerClientRuntime {
             connect();
         }
         if (playConnection == null && mc.thePlayer != null && mc.theWorld != null) mc.displayGuiScreen(null);
-        if (playConnection != null && mc.theWorld != null) dispatch();
+        if (playConnection != null && mc.theWorld != null) {
+            if (leaving == null) dispatch();
+            else if (closing.isDone()) leaveWorld(mc);
+        }
         ClientSession.tick(ClientTaskQueue.Phase.END);
+    }
+
+    private void leaveWorld(Minecraft mc) {
+        Request request = leaving;
+        leaving = null;
+        try {
+            closing.join();
+            mc.theWorld.sendQuittingDisconnectingPacket();
+            mc.loadWorld(null);
+            mc.displayGuiScreen(new GuiMainMenu());
+            offline = true;
+            playConnection = null;
+            loginAttempts = 0;
+        } catch (RuntimeException | AssertionError failure) {
+            inbox.reply(request, failure, java.util.Collections.emptyList());
+            return;
+        }
+        inbox.reply(request, null, java.util.Collections.emptyList());
     }
 
     private void connect() {
@@ -126,8 +155,13 @@ public final class MultiplayerClientRuntime {
         if (playConnection == null && loginAttempts > 0 && mc.theWorld != null && mc.thePlayer != null) {
             playConnection = mc.getNetHandler()
                 .getNetworkManager();
-            if (HorizonQAProperties.isLiveMode()) live = LiveParticipant.open();
-            MultiplayerFiles.publish(directory.resolve("ready"), true);
+            if (reconnecting == null) {
+                if (HorizonQAProperties.isLiveMode()) live = LiveParticipant.open();
+                MultiplayerFiles.publish(directory.resolve("ready"), true);
+            } else {
+                inbox.reply(reconnecting, null, java.util.Collections.emptyList());
+                reconnecting = null;
+            }
         }
     }
 
@@ -147,11 +181,25 @@ public final class MultiplayerClientRuntime {
                 unused -> participant.run(client -> HorizonQANetwork.Barrier.mark(connection, -request.barrier)));
     }
 
-    private void dispatch() {
+    void dispatch() {
         Request request = inbox.poll();
         if (request == null) return;
         List<String> diagnostics = new ArrayList<>();
         try {
+            if (Request.RECONNECT.equals(request.action)) {
+                if (!offline) throw new IllegalStateException("Client already connected");
+                offline = false;
+                reconnecting = request;
+                connect();
+                return;
+            }
+            if (offline) throw new IllegalStateException("Client is offline");
+            if (Request.DISCONNECT.equals(request.action)) {
+                closing = ClientSession.closeActive();
+                session = null;
+                leaving = request;
+                return;
+            }
             if (session == null && (!request.action.isEmpty() || request.captureFailure)) {
                 session = MultiplayerClient.openSession(
                     directory.resolve("artifacts")

@@ -10,7 +10,7 @@ import com.gtnewhorizons.horizonqa.internal.MultiplayerFiles;
 import com.gtnewhorizons.horizonqa.internal.MultiplayerRun;
 import com.gtnewhorizons.horizonqa.internal.SequenceRunner;
 
-/** Controls the real players and separately launched clients of a supervised multiplayer test. */
+/** Controls the real players of a supervised multiplayer test. */
 public final class MultiplayerTest {
 
     private final MultiplayerRun run;
@@ -21,16 +21,16 @@ public final class MultiplayerTest {
         this.run = run;
     }
 
-    /** Reports whether the dedicated server is running a supervised multiplayer session. */
+    /** Reports whether the server is running a supervised multiplayer session. */
     public static boolean isEnabled() {
         return MultiplayerFiles.server();
     }
 
-    /** Starts the test's only sequence and registers client cleanup on the dedicated server. */
+    /** Starts the test's only sequence and registers client cleanup, including rejoining offline guests. */
     public static MultiplayerScenario scenario(GameTestHelper helper) {
         MultiplayerRun run = MultiplayerRun.current();
         var sequence = (SequenceRunner) helper.startSequence();
-        helper.afterTestAsync(200, () -> run.finishCase(helper));
+        helper.afterTestAsync(500, () -> run.finishCase(helper));
         return new MultiplayerScenario(new MultiplayerTest(run, sequence), sequence);
     }
 
@@ -55,5 +55,15 @@ public final class MultiplayerTest {
 
     CompletionStage<Void> sameTick(Map<String, MultiplayerScenario.Action> actions) {
         return run.sameTick(sequence, actions);
+    }
+
+    /** Leaves the world without exiting the client. Completes after server logout. */
+    public CompletionStage<Void> disconnect(String player) {
+        return run.disconnect(sequence, player);
+    }
+
+    /** Rejoins with the same client. Completes after server login and a new rendered world frame. */
+    public CompletionStage<Void> reconnect(String player) {
+        return run.reconnect(sequence, player);
     }
 }

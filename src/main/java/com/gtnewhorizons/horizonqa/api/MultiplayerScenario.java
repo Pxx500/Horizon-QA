@@ -14,7 +14,7 @@ import com.gtnewhorizons.horizonqa.internal.MultiplayerFiles;
 import com.gtnewhorizons.horizonqa.internal.SequenceRunner;
 import com.gtnewhorizons.horizonqa.internal.SequenceRunner.StepOperation;
 
-/** Builds deferred server and client steps for one dedicated-server test. */
+/** Builds deferred server and client steps for one multiplayer test. */
 public final class MultiplayerScenario {
 
     private static final int DEFAULT_TIMEOUT_TICKS = 100;
@@ -27,7 +27,7 @@ public final class MultiplayerScenario {
         this.sequence = sequence;
     }
 
-    /** Resolves a launcher username on the server before any steps are scheduled. */
+    /** Resolves the current player entity. Resolve again inside a server step after reconnecting. */
     public EntityPlayerMP client(String name) {
         return session.player(name);
     }
@@ -42,6 +42,23 @@ public final class MultiplayerScenario {
         if (index < 0 || index >= players.size())
             throw new IllegalArgumentException("No client at index " + index + " in " + players);
         return client(players.get(index));
+    }
+
+    /** Leaves the game and waits for server logout. The LAN host must stay connected. */
+    public MultiplayerScenario disconnect(EntityPlayerMP player) {
+        String name = player.getCommandSenderName();
+        return async("disconnect " + name, test -> test.disconnect(name));
+    }
+
+    /** Rejoins with the same client and waits up to 400 ticks for the first new world frame. */
+    public MultiplayerScenario reconnect(EntityPlayerMP player) {
+        return reconnect(player, 400);
+    }
+
+    /** Allows an explicit server tick budget for login and rendering the new world. */
+    public MultiplayerScenario reconnect(EntityPlayerMP player, int ticks) {
+        String name = player.getCommandSenderName();
+        return async("reconnect " + name, ticks, test -> test.reconnect(name));
     }
 
     /** Schedules an action once on this participant. */

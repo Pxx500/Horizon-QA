@@ -13,6 +13,15 @@ import com.gtnewhorizons.horizonqa.api.client.ClientTest;
 @GameTestHolder(value = "horizonqaexamples", clientOnly = true)
 public final class InventoryClientTests {
 
+    /** Reuses the dedicated chest checks and captures the next rendered frame after they pass. */
+    @GameTest(timeoutTicks = 400)
+    public static void captureAfterChestInsert(GameTestHelper helper) {
+        ClientTest.scenario(helper)
+            .serverSteps(steps -> HelperApiTests.fillChest(helper, steps))
+            .capture("after-chest-insert")
+            .succeed();
+    }
+
     @GameTest(timeoutTicks = 400)
     public static void opensAndClosesInventory(GameTestHelper helper) {
         ClientTest.scenario(helper)
