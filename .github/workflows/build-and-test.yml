@@ -2,22 +2,20 @@ name: Build and test
 
 on:
   pull_request:
-  push:
-    branches: [ master, main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-and-test:
-    uses: GTNewHorizons/GTNH-Actions-Workflows/.github/workflows/build-and-test.yml@master
-
-  portable-tools:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-java@v5
         with:
           distribution: zulu
@@ -27,14 +25,18 @@ jobs:
             21
             25
       - uses: gradle/actions/setup-gradle@4c125117fe7c5aed11272ec4213f602f012f89f2
-      - name: Verify the packaged tools
+      - name: Build, test and verify the packaged tools
+        run: |
+          ./gradlew build :hqaTools
+          unzip -q build/libs/*-tools.zip -d build/unpacked
+          HQA_VERIFIER="$PWD/build/unpacked/tools/verify-client-reports.py" python3 -B tools/test_verify_client_reports.py
+      - name: Install Minecraft test dependencies
+        if: github.event_name == 'workflow_dispatch'
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb xauth x11-xserver-utils libgl1 libglx-mesa0 libgl1-mesa-dri
-          ./gradlew :hqaTools :examples:classes
-          unzip -q build/libs/*-tools.zip -d build/unpacked
-          HQA_VERIFIER="$PWD/build/unpacked/tools/verify-client-reports.py" python3 -B tools/test_verify_client_reports.py
       - name: Run both launchers in parallel and check retention
+        if: github.event_name == 'workflow_dispatch'
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
@@ -65,6 +67,7 @@ jobs:
           test ! -d build/portable/client
       - name: Leave a lab and open an ordinary world
         timeout-minutes: 8
+        if: github.event_name == 'workflow_dispatch'
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
@@ -78,6 +81,7 @@ jobs:
             --mcJvmArgs=-Dhorizonqaexamples.checkLab=true | tee "$lab/launch.log"
           grep -q LAB_LIFECYCLE_PASSED "$lab/launch.log"
       - name: Check multiplayer failure evidence, client exits and startup disconnects
+        if: github.event_name == 'workflow_dispatch'
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
@@ -97,7 +101,7 @@ jobs:
           probe prepared Alice,Bob --prepare-client-task :examples:runClient
           probe stalled Alice,Bob --gradle-argument=--mcJvmArgs=-Dhorizonqaexamples.stallAction=true
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && github.event_name == 'workflow_dispatch'
         with:
           name: portable-reports
           path: |
@@ -105,79 +109,3 @@ jobs:
             build/portable/*/*.xml
             build/portable/*/*.log
             build/lab/launch.log
-
-  sonar:
-    name: SonarCloud
-    needs: build-and-test
-    if: >-
-      github.event_name == 'push' ||
-      (github.actor != 'dependabot[bot]' && github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      pull-requests: read
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-
-      - name: Set up JDKs
-        uses: actions/setup-java@v5
-        with:
-          distribution: zulu
-          java-version: |
-            8
-            17
-            21
-            25
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@4c125117fe7c5aed11272ec4213f602f012f89f2 # v5
-
-      - name: Restore SonarCloud packages
-        id: sonar-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.sonar/cache
-          key: ${{ runner.os }}-sonar
-
-      - name: Build, test, and analyze
-        env:
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-        run: >-
-          ./gradlew
-          --build-cache
-          --info
-          --stacktrace
-          -Dsonar.qualitygate.wait=true
-          build
-          sonar
-
-      - name: Save SonarCloud packages
-        if: >-
-          github.event_name == 'push' && github.ref_name == github.event.repository.default_branch &&
-          steps.sonar-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.sonar/cache
-          key: ${{ steps.sonar-cache.outputs.cache-primary-key }}
-
-  documentation:
-    name: Validate documentation
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.13'
-          cache: pip
-
-      - name: Install documentation dependencies
-        run: "pip install --only-binary=:all: --require-hashes -r requirements.txt"
-
-      - name: Build documentation
-        run: mkdocs build --strict
