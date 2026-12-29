@@ -52,19 +52,36 @@ public final class FrameCapture {
         return capture(checkpoint, mc.displayWidth, mc.displayHeight);
     }
 
-    /** Reads the completed back buffer of the current window using its actual pixel dimensions */
+    /**
+     * Reads the completed back buffer of the current window using its actual pixel dimensions.
+     *
+     * @throws IllegalArgumentException if the checkpoint is not a simple artifact name or either dimension is
+     *                                  nonpositive
+     */
     public CompletableFuture<File> capture(String checkpoint, int width, int height) {
         validateCheckpoint(checkpoint);
         if (width <= 0 || height <= 0) throw new IllegalArgumentException("Framebuffer dimensions must be positive");
         IntBuffer pixels = BufferUtils.createIntBuffer(Math.multiplyExact(width, height));
         readBackBuffer(width, height, pixels);
-        CompletableFuture<File> write = CompletableFuture.supplyAsync(() -> {
-            BufferedImage image = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
+        return write(checkpoint, width, height, image -> {
             int[] row = new int[width];
             for (int y = 0; y < height; y++) {
                 pixels.get(row);
                 image.setRGB(0, height - y - 1, width, 1, row, 0, width);
             }
+        });
+    }
+
+    /** Offscreen supplies top-down ARGB, unlike the main window's bottom-up GL buffer */
+    CompletableFuture<File> capture(String checkpoint, int width, int height, int[] pixels) {
+        validateCheckpoint(checkpoint);
+        return write(checkpoint, width, height, image -> image.setRGB(0, 0, width, height, pixels, 0, width));
+    }
+
+    private CompletableFuture<File> write(String checkpoint, int width, int height, Consumer<BufferedImage> fill) {
+        CompletableFuture<File> write = CompletableFuture.supplyAsync(() -> {
+            BufferedImage image = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
+            fill.accept(image);
             File file = new File(directory, checkpoint + ".png");
             try {
                 Files.createDirectories(directory.toPath());
