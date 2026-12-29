@@ -4,7 +4,6 @@ import org.gradle.api.publish.maven.MavenPublication
 plugins {
     id("com.gtnewhorizons.gtnhconvention")
     jacoco
-    id("org.sonarqube") version "7.3.1.8318"
 }
 
 val hqaTools = tasks.register<Zip>("hqaTools") {
@@ -43,17 +42,6 @@ tasks.jacocoTestReport {
         xml.required.set(true)
         csv.required.set(false)
         html.required.set(true)
-    }
-}
-
-tasks.named("sonar") {
-    dependsOn(tasks.jacocoTestReport)
-}
-
-sonar {
-    properties {
-        property("sonar.projectKey", "GTNewHorizons_Horizon-QA")
-        property("sonar.organization", "gtnewhorizons")
     }
 }
 
