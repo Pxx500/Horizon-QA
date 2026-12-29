@@ -31,7 +31,7 @@ import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import cpw.mods.fml.common.gameevent.PlayerEvent.PlayerLoggedInEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
 
-/** Runs on the dedicated server thread and keeps the server authoritative for the scenario. */
+/** Coordinates participating clients on the server thread. */
 public final class MultiplayerRun {
 
     private static MultiplayerRun active;
@@ -41,6 +41,7 @@ public final class MultiplayerRun {
     private final Map<String, Pending> pending = new HashMap<>();
     private final Map<String, Long> sent = new HashMap<>();
     private final LinkedHashSet<String> used = new LinkedHashSet<>();
+    private final LinkedHashSet<String> offline = new LinkedHashSet<>();
     private ChunkCoordinates waitingPosition;
     private boolean listening;
     private boolean started;
@@ -86,9 +87,22 @@ public final class MultiplayerRun {
         return result;
     }
 
+    public CompletableFuture<Void> disconnect(String player) {
+        if (MultiplayerFiles.lanHost() && players.get(0)
+            .equals(player)) throw new IllegalArgumentException("The LAN host cannot leave its own server");
+        CompletableFuture<Void> result = send(player, Request.DISCONNECT, "", false, ignored -> {});
+        used.add(player);
+        return result;
+    }
+
+    public CompletableFuture<Void> reconnect(String player) {
+        if (!offline.contains(player)) throw new IllegalStateException("Client is not offline: " + player);
+        return send(player, Request.RECONNECT, "", false, ignored -> {});
+    }
+
     private CompletableFuture<Void> send(String player, String action, String argument, boolean captureFailure,
         Consumer<String> diagnostic) {
-        player(player);
+        if (!Request.RECONNECT.equals(action)) player(player);
         if (pending.containsKey(player))
             throw new IllegalStateException("Client already has an active action: " + player);
         long sequence = sent.getOrDefault(player, 0L) + 1;
@@ -98,22 +112,28 @@ public final class MultiplayerRun {
             MultiplayerFiles.requestFile(MultiplayerFiles.participant(player), sequence),
             new Request(id, action, argument, captureFailure));
         sent.put(player, sequence);
-        pending.put(player, new Pending(id, action, result, diagnostic));
-        return result;
+        Pending request = new Pending(id, action, result, diagnostic);
+        pending.put(player, request);
+        // A timed-out step cancels its own future. Cleanup must still observe the actual login or logout
+        return request.changesConnection() ? result.thenApply(ignored -> null) : result;
     }
 
     public CompletableFuture<Void> finishCase(GameTestHelper helper) {
         List<CompletableFuture<Void>> cleanup = new ArrayList<>();
         for (String player : used) {
             try {
-                Pending action = pending.remove(player);
+                Pending action = pending.get(player);
+                if (action != null && action.changesConnection()) {
+                    cleanup.add(action.result.thenCompose(ignored -> restoreConnection(player, helper)));
+                    continue;
+                }
                 if (action != null) {
+                    pending.remove(player);
                     MultiplayerFiles.expire(MultiplayerFiles.participant(player), sent.get(player));
                     helper.recordDiagnostic(player + " pendingAction=" + action.action);
                     action.result.cancel(false);
                 }
-                cleanup.add(
-                    send(player, "", "", helper.hasFailed(), line -> helper.recordDiagnostic(player + " " + line)));
+                cleanup.add(restoreConnection(player, helper));
             } catch (RuntimeException failure) {
                 // One missing participant must not short-circuit cleanup of the other windows
                 CompletableFuture<Void> failed = new CompletableFuture<>();
@@ -125,9 +145,15 @@ public final class MultiplayerRun {
         return CompletableFuture.allOf(cleanup.toArray(new CompletableFuture<?>[0]));
     }
 
+    private CompletableFuture<Void> restoreConnection(String player, GameTestHelper helper) {
+        if (offline.contains(player)) return reconnect(player);
+        return send(player, "", "", helper.hasFailed(), line -> helper.recordDiagnostic(player + " " + line));
+    }
+
     @SubscribeEvent
     public void playerJoined(PlayerLoggedInEvent event) {
-        if (waitingPosition == null || !(event.player instanceof EntityPlayerMP player)
+        if (started || waitingPosition == null
+            || !(event.player instanceof EntityPlayerMP player)
             || !players.contains(player.getCommandSenderName())) return;
         player.playerNetServerHandler.setPlayerLocation(
             waitingPosition.posX + 0.5,
@@ -143,11 +169,15 @@ public final class MultiplayerRun {
         if (Files.isRegularFile(
             MultiplayerFiles.directory()
                 .resolve("stop"))) {
-            MinecraftServer.getServer()
+            if (!MultiplayerFiles.lanHost()) MinecraftServer.getServer()
                 .initiateShutdown();
             return;
         }
         if (!listening) {
+            if (MultiplayerFiles.lanHost() && !Files.isRegularFile(
+                MultiplayerFiles.participant()
+                    .resolve("ready")))
+                return;
             if (!Loader.instance()
                 .hasReachedState(LoaderState.SERVER_STARTED)) return;
             if (HorizonQAProperties.usesVoidWorld()) waitingPosition = prepareArrivalPad(
@@ -173,11 +203,18 @@ public final class MultiplayerRun {
             Pending action = pending.get(player);
             Path dir = MultiplayerFiles.participant(player);
             Reply reply = MultiplayerFiles.read(dir.resolve(action.id + ".reply.json"), Reply.class);
-            if (connected(player) == null) {
+            if (!action.changesConnection() && connected(player) == null) {
                 pending.remove(player);
                 action.result
                     .completeExceptionally(new IllegalStateException("Multiplayer client disconnected: " + player));
             } else if (reply != null && action.id.equals(reply.id)) {
+                if (action.changesConnection() && reply.succeeded()) {
+                    boolean leaving = Request.DISCONNECT.equals(action.action);
+                    boolean loggedOut = connected(player) == null;
+                    if (loggedOut != leaving) continue;
+                    if (leaving) offline.add(player);
+                    else offline.remove(player);
+                }
                 pending.remove(player);
                 reply.diagnostics.forEach(action.diagnostic);
                 reply.complete(action.result, player, action.action);
@@ -218,6 +255,10 @@ public final class MultiplayerRun {
             this.id = id;
             this.action = action;
             this.result = result;
+        }
+
+        boolean changesConnection() {
+            return Request.DISCONNECT.equals(action) || Request.RECONNECT.equals(action);
         }
     }
 }

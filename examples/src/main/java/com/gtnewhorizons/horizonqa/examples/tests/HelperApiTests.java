@@ -11,10 +11,12 @@ import net.minecraft.inventory.IInventory;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.tileentity.TileEntity;
+import net.minecraft.tileentity.TileEntityChest;
 import net.minecraftforge.common.util.FakePlayer;
 
 import com.gtnewhorizons.horizonqa.api.GameTestHelper;
 import com.gtnewhorizons.horizonqa.api.ManualSession;
+import com.gtnewhorizons.horizonqa.api.ServerSteps;
 import com.gtnewhorizons.horizonqa.api.TestPos;
 import com.gtnewhorizons.horizonqa.api.Weather;
 import com.gtnewhorizons.horizonqa.api.annotation.BeforeBatch;
@@ -53,16 +55,24 @@ public class HelperApiTests {
         helper.succeed();
     }
 
+    /** Checks insertion with the same server steps used by the integrated client example. */
     @GameTest(timeoutTicks = 20)
     public static void chestInsertAndAssert(GameTestHelper helper) {
-        helper.setBlock(0, 0, 0, Blocks.chest);
-        helper.startSequence()
-            .thenIdle(1)
-            .thenExecute(() -> {
+        var sequence = helper.startSequence();
+        fillChest(helper, sequence);
+        sequence.thenSucceed();
+    }
+
+    static void fillChest(GameTestHelper helper, ServerSteps steps) {
+        steps.thenExecute("place the chest", () -> helper.setBlock(0, 0, 0, Blocks.chest))
+            .thenWaitUntil(
+                "chest inventory available",
+                10,
+                () -> helper.assertTileEntityPresent(TileEntityChest.class, 0, 0, 0))
+            .thenExecute("insert five diamonds", () -> {
                 helper.insertItem(0, 0, 0, new ItemStack(Items.diamond, 5));
                 helper.assertInventoryContains(0, 0, 0, new ItemStack(Items.diamond, 5));
-            })
-            .thenSucceed();
+            });
     }
 
     @GameTest(timeoutTicks = 20)

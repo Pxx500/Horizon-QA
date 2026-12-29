@@ -8,6 +8,7 @@ import java.util.function.Function;
 
 import net.minecraft.client.gui.GuiScreen;
 
+import com.gtnewhorizons.horizonqa.api.ServerSteps;
 import com.gtnewhorizons.horizonqa.client.ClientTestRuntime;
 import com.gtnewhorizons.horizonqa.client.FrameCapture;
 import com.gtnewhorizons.horizonqa.client.LwjglInput;
@@ -193,6 +194,19 @@ public final class ClientScenario {
     public ClientScenario awaitClient(String label, Consumer<ClientTest> assertion) {
         Objects.requireNonNull(assertion, "assertion");
         return awaitAsync(StepOperation.CLIENT_WAIT, label, c -> c.run(assertion));
+    }
+
+    /**
+     * Appends shared server steps to this scenario's sequence. The callback runs immediately during authoring.
+     * Supply each wait's budget inside the callback and finish the scenario separately with {@link #succeed()}.
+     *
+     * @throws IllegalStateException if a step label, timeout override or drag is pending, or authoring has ended
+     */
+    public ClientScenario serverSteps(Consumer<ServerSteps> register) {
+        checkOpen();
+        checkNoPendingOptions();
+        register.accept(sequence);
+        return this;
     }
 
     /** Runs custom server code once at END. Runs in sequence with the scenario's client steps */
