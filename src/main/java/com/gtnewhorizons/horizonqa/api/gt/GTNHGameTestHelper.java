@@ -124,6 +124,13 @@ public class GTNHGameTestHelper {
         }
     }
 
+    /** Prepare a tile entity for removal by the grid sweep. */
+    public static void prepareRemoval(TileEntity tile) {
+        if (Loader.isModLoaded("gregtech_nh") && tile instanceof IGregTechTileEntity gregTechTile) {
+            gtAdapter().prepareRemoval(gregTechTile);
+        }
+    }
+
     private static GTAdapter gtAdapter() {
         return AdapterHolder.INSTANCE;
     }

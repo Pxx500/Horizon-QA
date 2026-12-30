@@ -15,6 +15,8 @@ import net.minecraft.world.chunk.Chunk;
 import net.minecraft.world.chunk.NibbleArray;
 import net.minecraft.world.chunk.storage.ExtendedBlockStorage;
 
+import com.gtnewhorizons.horizonqa.api.gt.GTNHGameTestHelper;
+
 final class GridSweeper {
 
     private GridSweeper() {}
@@ -138,7 +140,10 @@ final class GridSweeper {
             }
             for (ChunkPosition pos : toRemove) {
                 TileEntity te = teMap.remove(pos);
-                if (te != null) te.invalidate();
+                if (te != null) {
+                    GTNHGameTestHelper.prepareRemoval(te);
+                    te.invalidate();
+                }
                 if (notifyClients) {
                     world.markBlockForUpdate(chunkBaseX + pos.chunkPosX, pos.chunkPosY, chunkBaseZ + pos.chunkPosZ);
                 }
