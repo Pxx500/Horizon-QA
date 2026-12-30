@@ -42,6 +42,7 @@ import com.gtnewhorizons.horizonqa.internal.GameTestInstance;
 import com.gtnewhorizons.horizonqa.internal.RandomBlockTicks;
 import com.gtnewhorizons.horizonqa.internal.SequenceRunner;
 import com.gtnewhorizons.horizonqa.live.LiveGate;
+import com.gtnewhorizons.horizonqa.live.profile.TickProfiler;
 import com.mojang.authlib.GameProfile;
 
 import cpw.mods.fml.common.Loader;
@@ -181,6 +182,29 @@ public class GameTestHelper {
      */
     public TickCallbackHandle onEachTickDisabled(String name, Runnable callback) {
         return instance.addEachTickCallback(name, callback, false);
+    }
+
+    /**
+     * Measures whole server ticks starting with the next tick, in CI or a live session.
+     * Test cleanup finishes a short window and marks it truncated. The artifact is named
+     * {@code profile-<name>.json} with unsafe filename characters replaced by underscores.
+     *
+     * @param name        non-blank profile name, unique within this test after sanitizing
+     * @param warmupTicks number of complete ticks to skip before sampling (0 to 120,000)
+     * @param sampleTicks number of complete ticks to measure (1 to 12,000)
+     * @return a handle to poll on the server thread
+     * @throws IllegalArgumentException for a blank name or a tick count outside its range
+     */
+    public TickProfile profileTicks(String name, int warmupTicks, int sampleTicks) {
+        if (name == null || name.trim()
+            .isEmpty()) throw new IllegalArgumentException("Expected a profile name");
+        TickProfile profile = TickProfiler.start(
+            name,
+            warmupTicks,
+            sampleTicks,
+            () -> artifact("profile-" + HorizonQAProperties.artifactName(name) + ".json"));
+        afterTest(() -> TickProfiler.finish(profile));
+        return profile;
     }
 
     /** Register {@code callback} to run once when this test ends, regardless of outcome. */

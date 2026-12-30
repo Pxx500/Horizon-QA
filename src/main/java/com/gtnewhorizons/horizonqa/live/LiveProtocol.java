@@ -22,6 +22,7 @@ import com.google.gson.stream.JsonReader;
 import com.google.gson.stream.JsonToken;
 import com.gtnewhorizons.horizonqa.HorizonQAMod;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties;
+import com.gtnewhorizons.horizonqa.api.TickProfile;
 import com.gtnewhorizons.horizonqa.internal.HeldCells;
 import com.gtnewhorizons.horizonqa.internal.RunOptions;
 import com.gtnewhorizons.horizonqa.live.inspect.CellInspector;
@@ -229,6 +230,21 @@ final class LiveProtocol {
 
     void respond(LiveRequest request, LiveCode code, String message, JsonObject data) throws IOException {
         write(replyFile(request.seq()), reply(request, code, message, Collections.emptyList(), data));
+    }
+
+    static JsonObject profileSummary(TickProfile profile) {
+        JsonObject summary = new JsonObject();
+        summary.addProperty(
+            "file",
+            profile.artifactFile()
+                .getAbsolutePath());
+        JsonObject full = profile.result()
+            .toJson();
+        for (String key : new String[] { "minMs", "meanMs", "p50Ms", "p95Ms", "p99Ms", "effectiveTps",
+            "allocatedBytesPerTick", "actualSampleTicks", "requestedSampleTicks", "interrupted", "truncated" }) {
+            summary.add(key, full.get(key));
+        }
+        return summary;
     }
 
     static JsonObject runData(RunResult result, RunOptions options, JsonObject applied, HeldCells held) {

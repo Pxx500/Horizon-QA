@@ -37,6 +37,7 @@ Use `pos("label")` when a position must be stored or passed to another API. Use 
 | `afterTestAsync(int, Supplier<? extends CompletionStage<?>>)` | Register bounded asynchronous teardown before ordinary cleanup |
 | `hasFailed()` | Check on the server thread if execution or a previous cleanup has failed or timed out |
 | `getTestId()` | Obtain the selected test id including its parameter case suffix |
+| `TickProfile profileTicks(String, int, int)` | [Measure server ticks](#profiling-server-ticks) after a warmup window |
 | `artifact(String)` | Get the path for a [file the test keeps](../guide/writing-tests.md#keeping-files-from-a-test) |
 | `recordDiagnostic(String)` | Append a report line from the server test thread |
 | `liveBreakpoint(String)` | Record `breakpoint=<reason>` and [pause a live session](../guide/live-testing.md#breakpoints) at the next tick boundary. Ordinary CI and `shared-run` keep running |
@@ -54,6 +55,21 @@ position while reports identify the named callback. Call `disable()` to pause th
 resume it, or `remove()` to unregister it permanently. These operations are idempotent; enabling or
 disabling a removed handle has no effect. Actual registration and state changes appear in the test event
 log. See [Scoped sequence windows](../guide/negative-tests.md#scoped-sequence-windows).
+
+## Profiling server ticks
+
+`helper.profileTicks("workload", 10, 40)` skips the next 10 whole server ticks, then measures 40. Call it on the server thread with a non-blank name, 0 to 120,000 warmup ticks and 1 to 12,000 sample ticks. Each window measures the entire server, including other active tests. Select one benchmark at a time for repeatable comparisons.
+
+```java
+TickProfile profile = helper.profileTicks("workload", 10, 40);
+helper.succeedWhen(profile::isComplete);
+```
+
+`profile.result()` returns a `TickProfileResult` after completion and throws `IllegalStateException` while running. `profile.artifactFile()` points to `profile-workload.json` in the test's artifact directory. Characters outside ASCII letters, digits, dot, underscore and dash become underscores in the filename. Use distinct names after this substitution. Cleanup writes a truncated result if the test ends early.
+
+`TickProfileResult.assertMeanUnder(double maxMeanMs)` and `assertP95Under(double maxP95Ms)` check inclusive millisecond budgets. Both throw `AssertionError` if the sample is empty or the corresponding statistic exceeds its limit. Check `interrupted()` and `truncated()` separately if you require an uninterrupted, complete window.
+
+`TickProfileResult.toJson()` uses the same [measurement fields and comparison command](../guide/live-testing.md#profile-server-ticks) in CI and live sessions. The runnable `horizonqaexamples:ProfileBenchmarkTests.tickWorkloadBenchmark` example checks the sample count and artifact before passing.
 
 ## Client scenarios
 

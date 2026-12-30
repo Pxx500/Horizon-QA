@@ -42,7 +42,7 @@ class LiveLauncherTest(unittest.TestCase):
         return directory, deleted
 
     def invoke(self, command, *args, root=None):
-        session = ["--session-dir", str(root or self.root)]
+        session = [] if command == "compare" else ["--session-dir", str(root or self.root)]
         if command == "shared-run":
             session = ["--shared-dir", str(self.root / "shared")]
         argv = [str(script), command, *session, *args]
@@ -57,6 +57,115 @@ class LiveLauncherTest(unittest.TestCase):
 
     def request(self):
         return live.read_json(self.root / "requests/000001.request.json")
+
+    def test_profile_window_sent_only_with_samples(self):
+        for seq, flags, warmup in ((1, ["--profile-warmup", "10"], 10), (2, [], 0)):
+            result = self.invoke("run", "--no-wait", "--profile-samples", "40", *flags)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            request = live.read_json(self.root / f"requests/{seq:06d}.request.json")
+            self.assertEqual(request["args"]["profile"], dict(warmupTicks=warmup, sampleTicks=40))
+        result = self.invoke("run", "--no-wait", "--profile-warmup", "5")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("profile", live.read_json(self.root / "requests/000003.request.json")["args"])
+
+    def test_invalid_profiles_are_not_submitted(self):
+        for flags in (["--profile-warmup", "-1", "--profile-samples", "1"], ["--profile-samples", "0"],
+                      ["--profile-samples", "12001"], ["--profile-samples", "2147483647"],
+                      ["--profile-warmup", "120001", "--profile-samples", "1"]):
+            self.assertEqual(self.invoke("run", "--no-wait", *flags).returncode, 2)
+        self.assertFalse(any((self.root / "requests").iterdir()))
+
+    @staticmethod
+    def profile():
+        return dict(name="workload", requestedWarmupTicks=10, actualWarmupTicks=10, requestedSampleTicks=40,
+                    actualSampleTicks=40, minMs=0.1, meanMs=2.5, p50Ms=2, p95Ms=4, p99Ms=5, effectiveTps=400,
+                    allocatedBytesPerTick=64, gcCountDelta=0, gcTimeMsDelta=0, heapDeltaBytes=-50,
+                    turboMultiplier=1, javaVersion="1.8", classesRedefined=0, interrupted=False, truncated=False)
+
+    def compare_profiles(self, baseline, candidate, *flags):
+        first, second = self.root / "a.json", self.root / "b.json"
+        live.write_json(first, baseline)
+        live.write_json(second, candidate)
+        return self.invoke("compare", str(first), str(second), *flags)
+
+    def test_compare_deltas_precision_and_zero_baseline(self):
+        baseline = self.profile()
+        result = self.compare_profiles(baseline, dict(baseline, minMs=0.3, meanMs=2, gcCountDelta=1,
+                                                     allocatedBytesPerTick=96, heapDeltaBytes=-10))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual((data["warnings"], result.stderr), ([], ""))
+        self.assertEqual(data["budgetViolations"], [])
+        self.assertFalse(data["regression"])
+        metrics = data["metrics"]
+        self.assertEqual(len(metrics), 10)
+        self.assertEqual(metrics["meanMs"], dict(baseline=2.5, candidate=2, delta=-0.5, pctChange=-20))
+        self.assertEqual(metrics["minMs"]["delta"], 0.2)
+        self.assertEqual(metrics["allocatedBytesPerTick"]["pctChange"], 50)
+        self.assertEqual(metrics["heapDeltaBytes"]["delta"], 40)
+        self.assertIsNone(metrics["heapDeltaBytes"]["pctChange"])
+        self.assertIsNone(metrics["gcCountDelta"]["pctChange"])
+
+    def test_compare_budgets_are_inclusive_and_collect_all_violations(self):
+        baseline = self.profile()
+        candidate = dict(baseline, meanMs=2.75, p95Ms=4.5, allocatedBytesPerTick=80)
+        flags = ["--max-mean-regression-pct", "10", "--max-p95-regression-pct", "12.5",
+                 "--max-alloc-regression-pct", "25"]
+        result = self.compare_profiles(baseline, candidate, *flags)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(json.loads(result.stdout)["regression"])
+        flags[1::2] = ["9", "12", "24"]
+        result = self.compare_profiles(baseline, candidate, *flags)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertTrue(data["regression"])
+        self.assertEqual(data["budgetViolations"], [
+            dict(metric="meanMs", pctChange=10, maxRegressionPct=9),
+            dict(metric="p95Ms", pctChange=12.5, maxRegressionPct=12),
+            dict(metric="allocatedBytesPerTick", pctChange=25, maxRegressionPct=24)])
+
+    def test_compare_zero_baseline_and_unmeasurable_budgets(self):
+        baseline = dict(self.profile(), allocatedBytesPerTick=0)
+        flag = "--max-alloc-regression-pct"
+        self.assertEqual(self.compare_profiles(baseline, baseline, flag, "0").returncode, 0)
+        result = self.compare_profiles(baseline, self.profile(), flag, "50")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIsNone(json.loads(result.stdout)["budgetViolations"][0]["pctChange"])
+        for limit in ("nan", "inf", "-1"):
+            self.assertEqual(self.compare_profiles(baseline, baseline, flag, limit).returncode, 2)
+        for candidate in (dict(baseline, allocatedBytesPerTick=None), dict(baseline, actualSampleTicks=0)):
+            self.assertEqual(self.compare_profiles(baseline, candidate, flag, "10").returncode, 2)
+
+    def test_allocation_budget_rejects_either_truncated_profile(self):
+        full = self.profile()
+        short = dict(full, actualSampleTicks=1, truncated=True)
+        for baseline, candidate in ((full, short), (short, full)):
+            result = self.compare_profiles(baseline, candidate, "--max-alloc-regression-pct", "0")
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("truncated", result.stderr)
+
+    def test_compare_warns_on_environment_and_incomplete_windows(self):
+        baseline = dict(self.profile(), interrupted=True, allocatedBytesPerTick=None)
+        candidate = dict(self.profile(), truncated=True, javaVersion="17", turboMultiplier=2,
+                         requestedWarmupTicks=20, requestedSampleTicks=90, classesRedefined=1)
+        result = self.compare_profiles(baseline, candidate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertNotIn("allocatedBytesPerTick", data["metrics"])
+        self.assertEqual(len(data["warnings"]), 7)
+        for key in ("javaVersion", "turboMultiplier", "requestedWarmupTicks", "requestedSampleTicks",
+                    "classesRedefined", "baseline is interrupted", "candidate is truncated"):
+            self.assertTrue(any(key in warning for warning in data["warnings"]))
+            self.assertIn(key, result.stderr)
+
+    def test_compare_rejects_missing_or_invalid_files(self):
+        self.assertEqual(self.invoke("compare", str(self.root / "missing"), "other").returncode, 2)
+        for bad in ([], {}, dict(self.profile(), minMs=True), dict(self.profile(), interrupted=0),
+                    dict(self.profile(), p95Ms=float("nan")), dict(self.profile(), actualSampleTicks=41)):
+            result = self.compare_profiles(self.profile(), bad)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("b.json", result.stderr)
 
     def test_command_preserves_slash_and_returns_reply_even_for_zero_executions(self):
         self.reply("command", result=0, lines=["unknown command"], truncated=False)
@@ -179,17 +288,21 @@ class LiveLauncherTest(unittest.TestCase):
             live.write_json(directory / "live.json", dict(sessionId="session", seq=seq, code="OK", data=data))
             live.write_json(directory / "horizonqa-result.json",
                             dict(launchId=f"session-{seq}", status="passed", wallTimeSeconds=1.5))
+        live.write_json(runs / "000002/profile.json", self.profile())
         result = self.invoke("history")
         self.assertEqual(result.returncode, 0, result.stderr)
         history = json.loads(result.stdout)
         self.assertEqual(history["sessionId"], "session")
         first, second = history["runs"]
         self.assertEqual(first, dict(seq=2, tests=["fast"], exitCode=0, status="passed", counts=dict(passed=1),
-                                     wallTimeSeconds=1.5, applied=dict(dynamic=["Suite"]), held=None, failures=[]))
+                                     wallTimeSeconds=1.5, applied=dict(dynamic=["Suite"]), held=None,
+                                     profileMeanMs=2.5, profileP95Ms=4, failures=[]))
         self.assertEqual(second["seq"], 1000000)
         self.assertEqual(second["tests"], ["slow", "skip"])
         self.assertEqual(second["failures"], [failure])
         self.assertEqual(second["held"]["failureSnapshots"]["slow"], "failure-state.json")
+        self.assertIsNone(second["profileMeanMs"])
+        self.assertIsNone(second["profileP95Ms"])
 
     def test_history_includes_failed_and_empty_runs_without_reports(self):
         failure = dict(id="broken", status="ERROR", message="aborted")
@@ -877,7 +990,8 @@ Path("closed.json").write_text(json.dumps(dict(protocol=1, sessionId=Path.cwd().
 
     def test_restart_dead_pid_reruns_highest_run_without_recompiling_or_replaying_deletions(self):
         root = self.restart_source()
-        params = dict(tests=["example:test"], keepOnFailure=True, startPaused=True)
+        params = dict(tests=["example:test"], keepOnFailure=True, startPaused=True,
+                      profile=dict(warmupTicks=10, sampleTicks=20))
         for seq, verb, args in [(999999, "run", dict(tests=["older"])), (1000000, "run", params),
                                 (1000001, "status", {})]:
             live.write_json(root / f"requests/{seq:06d}.claimed.json",
@@ -1196,6 +1310,7 @@ with live['acquire_lock'](Path(sys.argv[2]), time.monotonic() + 10):
         def run(args, params, reserved):
             seq, stage = reserved
             self.assertEqual(params["deleted"], dict(mod=[], test=[]))
+            self.assertEqual(params["profile"], dict(warmupTicks=3, sampleTicks=8))
             self.assertEqual(params["tests"], ["x:Test"])
             self.assertEqual(live.inventory([stage]), {"test/Test.class": b"test",
                                                        "test/assets/x/horizonqastructures/t.json": b"{}"})
@@ -1212,7 +1327,8 @@ with live['acquire_lock'](Path(sys.argv[2]), time.monotonic() + 10):
         with patch.object(live, "start", side_effect=self.shared_start) as start, \
                 patch.object(live, "send_one", side_effect=run), \
                 patch.object(live, "compile_outputs", side_effect=lambda *a: (self.root / "test/Test.class").write_bytes(b"test")):
-            result = self.shared("--compile-cmd", "compile", "--output-dir", str(target), first=True)
+            result = self.shared("--compile-cmd", "compile", "--output-dir", str(target),
+                                 "--profile-warmup", "3", "--profile-samples", "8", first=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(start.call_args.args[0].test_classes, [])
         self.assertIsNone(start.call_args.args[0].compile_cmd)

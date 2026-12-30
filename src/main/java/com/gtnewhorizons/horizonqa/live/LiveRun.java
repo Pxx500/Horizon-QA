@@ -13,9 +13,11 @@ import java.util.function.LongSupplier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.WorldServer;
 
+import com.github.bsideup.jabel.Desugar;
 import com.google.gson.JsonObject;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties.SelectorParseResult;
+import com.gtnewhorizons.horizonqa.api.TickProfile;
 import com.gtnewhorizons.horizonqa.internal.GameTestCatalog;
 import com.gtnewhorizons.horizonqa.internal.GameTestRegistry;
 import com.gtnewhorizons.horizonqa.internal.GameTestSelection;
@@ -28,6 +30,7 @@ import com.gtnewhorizons.horizonqa.live.LiveProtocol.RequestException;
 import com.gtnewhorizons.horizonqa.live.inspect.CellInspector;
 import com.gtnewhorizons.horizonqa.live.inspect.CellSnapshot;
 import com.gtnewhorizons.horizonqa.live.inspect.RunLogBuffer;
+import com.gtnewhorizons.horizonqa.live.profile.TickProfiler;
 import com.gtnewhorizons.horizonqa.live.reload.ClassPlan;
 import com.gtnewhorizons.horizonqa.structure.OverlayResourceLoader;
 
@@ -36,10 +39,32 @@ final class LiveRun {
 
     private final LiveProtocol protocol;
     final LiveRequest request;
+    private TickProfile profile;
     private LiveReload.Batch batch = new LiveReload.Batch();
     private final Map<String, String> snapshots = new LinkedHashMap<>();
     private final RunLogBuffer logs;
     private final LongSupplier tick;
+
+    @Desugar
+    record ProfileOptions(int warmupTicks, int sampleTicks) {}
+
+    static ProfileOptions profileOptions(JsonObject args) {
+        if (!args.has("profile")) return null;
+        if (!args.get("profile")
+            .isJsonObject()) throw new IllegalArgumentException("Expected profile object");
+        JsonObject value = args.getAsJsonObject("profile");
+        int warmup = CellInspector.integer(value.get("warmupTicks"));
+        int samples = CellInspector.integer(value.get("sampleTicks"));
+        TickProfiler.validateCounts(warmup, samples);
+        return new ProfileOptions(warmup, samples);
+    }
+
+    TickProfile finishProfile() {
+        TickProfile current = profile;
+        profile = null;
+        if (current != null) TickProfiler.finish(current);
+        return current;
+    }
 
     @FunctionalInterface
     interface Completion {
@@ -62,8 +87,9 @@ final class LiveRun {
         return protocol.reply(request, code, message, batch.warnings, data);
     }
 
-    void start(GameTestCatalog startup, LiveReload reload, boolean keep, BiConsumer<WorldServer, List<TestCell>> sweep,
-        Runnable beforeStart, Completion done) throws IOException, RequestException {
+    void start(GameTestCatalog startup, LiveReload reload, boolean keep, ProfileOptions profiling,
+        BiConsumer<WorldServer, List<TestCell>> sweep, Runnable beforeStart, Completion done)
+        throws IOException, RequestException {
         String tests = request.tests();
         SelectorParseResult selectors = HorizonQAProperties.parseSelectors(tests);
         if (!selectors.issues()
@@ -115,6 +141,13 @@ final class LiveRun {
             .live(catalog, selection.selectedTests(), options, sweep, (result, cells, failed) -> {
                 HeldCells held = failed.isEmpty() ? null : new HeldCells(failed, snapshots);
                 JsonObject data = LiveProtocol.runData(result, options, batch.applied(), held);
+                try {
+                    TickProfile finished = finishProfile();
+                    if (finished != null) data.add("profile", LiveProtocol.profileSummary(finished));
+                } catch (UncheckedIOException failure) {
+                    done.complete(failure(LiveCode.INTERNAL_ERROR, failure.toString()), cells, held);
+                    return;
+                }
                 boolean interrupted = result.issues()
                     .stream()
                     .anyMatch(issue -> "EXECUTION_ABORTED".equals(issue.kind()));
@@ -129,6 +162,14 @@ final class LiveRun {
                     held);
             });
         beforeStart.run();
+        if (profiling != null) {
+            profile = TickProfiler.start(
+                "run",
+                profiling.warmupTicks(),
+                profiling.sampleTicks(),
+                () -> dir.resolve("profile.json")
+                    .toFile());
+        }
         if (run.start() == ReportedRun.StartStatus.ALREADY_ACTIVE) {
             throw new RequestException(LiveCode.BUSY, "Another runner acquired the server");
         }

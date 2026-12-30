@@ -53,6 +53,7 @@ import com.gtnewhorizons.horizonqa.internal.GameTestRegistry;
 import com.gtnewhorizons.horizonqa.internal.GameTestRunner;
 import com.gtnewhorizons.horizonqa.internal.ReportedRun;
 import com.gtnewhorizons.horizonqa.internal.TestCell;
+import com.gtnewhorizons.horizonqa.live.profile.TickProfiler;
 import com.gtnewhorizons.horizonqa.live.reload.ClassPlan.PlanWarning;
 import com.gtnewhorizons.horizonqa.live.reload.ClassReplay;
 import com.gtnewhorizons.horizonqa.live.reload.ReloadState;
@@ -297,6 +298,74 @@ public class LiveSessionTest {
             reply.get("restartRequired")
                 .getAsBoolean());
         assertFalse(Files.exists(protocol.run(1)));
+    }
+
+    @Test
+    public void rejectsInvalidProfileBeforeDiscovery() throws Exception {
+        int seq = 1;
+        for (String value : new String[] { "null", "[]", "{}", "{\"warmupTicks\":-1,\"sampleTicks\":1}",
+            "{\"warmupTicks\":0,\"sampleTicks\":0}", "{\"warmupTicks\":0,\"sampleTicks\":1.5}",
+            "{\"warmupTicks\":120001,\"sampleTicks\":1}", "{\"warmupTicks\":0,\"sampleTicks\":12001}",
+            "{\"warmupTicks\":0,\"sampleTicks\":2147483647}", "{\"warmupTicks\":\"0\",\"sampleTicks\":1}" }) {
+            assertEquals(
+                "INVALID_REQUEST",
+                dispatch(seq++, "run", "{\"profile\":" + value + "}").get("code")
+                    .getAsString());
+        }
+    }
+
+    @Test
+    public void pausedRunPublishesPartialProfileOnAbort() throws Exception {
+        beginRun(",\"profile\":{\"warmupTicks\":0,\"sampleTicks\":3}");
+        TickProfiler.afterServerTick(TickProfiler.beforeServerTick());
+        dispatch(4, "pause", "{}");
+        dispatch(5, "resume", "{}");
+        assertTrue(ReportedRun.requestAbort("test cancellation"));
+        GameTestRunner.handleTickStart();
+        LiveGate.beforeTick(null);
+        JsonObject summary = read(protocol.replyFile(1)).getAsJsonObject("data")
+            .getAsJsonObject("profile");
+        Path file = protocol.run(1)
+            .resolve("profile.json");
+        assertEquals(
+            file.toString(),
+            summary.get("file")
+                .getAsString());
+        JsonObject full = read(file);
+        assertEquals(
+            1,
+            full.get("actualSampleTicks")
+                .getAsInt());
+        assertTrue(
+            full.get("truncated")
+                .getAsBoolean());
+        assertTrue(
+            full.get("interrupted")
+                .getAsBoolean());
+        assertEquals(
+            12,
+            summary.entrySet()
+                .size());
+        summary.remove("file");
+        summary.entrySet()
+            .forEach(entry -> assertEquals(full.get(entry.getKey()), entry.getValue()));
+        assertEquals(0L, TickProfiler.beforeServerTick());
+    }
+
+    @Test
+    public void closingSessionReleasesRunWindow() throws Exception {
+        beginRun(",\"startPaused\":true,\"profile\":{\"warmupTicks\":1,\"sampleTicks\":3}");
+        LiveGate.shutdown("server-stopped", null);
+        JsonObject full = read(
+            protocol.run(1)
+                .resolve("profile.json"));
+        assertTrue(
+            full.get("truncated")
+                .getAsBoolean());
+        assertTrue(
+            full.get("interrupted")
+                .getAsBoolean());
+        assertEquals(0L, TickProfiler.beforeServerTick());
     }
 
     private void beginRun() throws Exception {

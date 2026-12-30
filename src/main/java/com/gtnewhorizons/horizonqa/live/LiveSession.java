@@ -36,6 +36,7 @@ import com.gtnewhorizons.horizonqa.live.inspect.CellInspector;
 import com.gtnewhorizons.horizonqa.live.inspect.CellSnapshot;
 import com.gtnewhorizons.horizonqa.live.inspect.RunLogBuffer;
 import com.gtnewhorizons.horizonqa.live.inspect.SyncedState;
+import com.gtnewhorizons.horizonqa.live.profile.TickProfiler;
 import com.gtnewhorizons.horizonqa.live.reload.ClassPlan.PlanWarning;
 
 import cpw.mods.fml.common.FMLCommonHandler;
@@ -418,6 +419,7 @@ public final class LiveSession {
 
     private void pause() {
         paused = true;
+        TickProfiler.markInterrupted();
     }
 
     private void resume() {
@@ -576,13 +578,14 @@ public final class LiveSession {
     }
 
     private void run(LiveRequest request, MinecraftServer server) {
+        LiveRun.ProfileOptions profiling = LiveRun.profileOptions(request.args());
         LiveRun run = new LiveRun(protocol, request, logs, () -> tick + 1);
         active = run;
         try {
             boolean startPaused = request.flag("startPaused");
             boolean keep = request.flag("keepOnFailure");
             ignoreBreakpoints = request.flag("ignoreBreakpoints");
-            run.start(startupCatalog, reload, keep, LiveSession::clearCells, () -> {
+            run.start(startupCatalog, reload, keep, profiling, LiveSession::clearCells, () -> {
                 release(server);
                 breakpoint = null;
                 logs.clear();
@@ -657,7 +660,16 @@ public final class LiveSession {
         }
     }
 
+    private void finishActiveProfile() {
+        try {
+            active.finishProfile();
+        } catch (UncheckedIOException failure) {
+            HorizonQAMod.LOG.error("Cannot finish live profile", failure);
+        }
+    }
+
     private void publish(String json) {
+        finishActiveProfile();
         Path file = protocol.replyFile(active.request.seq());
         active = null;
         updateStatus();
@@ -721,6 +733,7 @@ public final class LiveSession {
                     HorizonQAMod.LOG.error("Cannot finish interrupted live run", failure);
                 }
             }
+            finishActiveProfile();
             respond(active.request, LiveCode.RUN_INTERRUPTED, "Live session ended: " + shutdown.reason());
             active = null;
             pendingReply = null;

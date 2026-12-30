@@ -4,8 +4,10 @@
 import argparse
 from collections import deque
 from contextlib import nullcontext
+from decimal import Decimal
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -546,7 +548,7 @@ def last_run(root, session):
         params = request["args"]
         if not isinstance(params, dict) or not isinstance(params.get("tests", []), list):
             raise ValueError(f"Invalid run arguments for sequence {seq}")
-        result = {key: params[key] for key in ("keepOnFailure", "startPaused") if key in params}
+        result = {key: params[key] for key in ("keepOnFailure", "startPaused", "profile") if key in params}
         result["tests"] = params.get("tests", [])
         return result
     raise ValueError(f"No previous run request in {requests}")
@@ -888,10 +890,16 @@ def command_args(args):
     if args.command == "status":
         return {key: True for key in ("gc", "threads") if getattr(args, key)}
     if args.command in ("run", "shared-run"):
+        if not 0 <= args.profile_warmup <= 120000:
+            raise ValueError("--profile-warmup must be in 0..120000")
+        if args.profile_samples is not None and not 1 <= args.profile_samples <= 12000:
+            raise ValueError("--profile-samples must be in 1..12000")
         tests = [token.strip() for group in args.tests for token in group.split(",")]
         if "" in tests:
             raise ValueError("Empty test selector")
         params = dict(tests=tests, keepOnFailure=args.keep_on_failure, startPaused=args.start_paused)
+        if args.profile_samples is not None:
+            params["profile"] = dict(warmupTicks=args.profile_warmup, sampleTicks=args.profile_samples)
         return params
     if args.command not in ("step", "inspect"):
         return {}
@@ -1134,6 +1142,79 @@ def send_one(args, params=None, reserved=None):
     return reply, 0
 
 
+PROFILE_METRICS = ("minMs", "meanMs", "p50Ms", "p95Ms", "p99Ms", "effectiveTps", "allocatedBytesPerTick",
+                   "gcCountDelta", "gcTimeMsDelta", "heapDeltaBytes")
+PROFILE_ENVIRONMENT = ("javaVersion", "turboMultiplier", "requestedWarmupTicks", "requestedSampleTicks",
+                       "classesRedefined")
+PROFILE_FLAGS = ("interrupted", "truncated")
+
+
+def load_profile(path):
+    profile = read_json(path)
+    if not isinstance(profile, dict):
+        raise ValueError(f"{path}: expected a profile object")
+    for key in (*PROFILE_METRICS, *PROFILE_ENVIRONMENT, *PROFILE_FLAGS, "actualWarmupTicks", "actualSampleTicks", "name"):
+        if key not in profile:
+            raise ValueError(f"{path}: missing {key}")
+        value = profile[key]
+        if key == "allocatedBytesPerTick" and value is None:
+            continue
+        if key in PROFILE_FLAGS:
+            valid = isinstance(value, bool)
+        elif key in ("javaVersion", "name"):
+            valid = isinstance(value, str) and value.strip()
+        elif key.endswith("Ms") or key in ("effectiveTps", "allocatedBytesPerTick"):
+            valid = type(value) in (int, float) and math.isfinite(value) and value >= 0
+        else:
+            valid = type(value) is int and (value >= 0 or key == "heapDeltaBytes")
+        if not valid:
+            raise ValueError(f"{path}: invalid {key}")
+    if (profile["requestedSampleTicks"] < 1 or profile["actualSampleTicks"] > profile["requestedSampleTicks"]
+            or profile["actualWarmupTicks"] > profile["requestedWarmupTicks"]):
+        raise ValueError(f"{path}: invalid tick counts")
+    return profile
+
+
+def compare(args):
+    baseline, candidate = load_profile(args.baseline), load_profile(args.candidate)
+    if args.max_alloc_regression_pct is not None and (baseline["truncated"] or candidate["truncated"]):
+        raise ValueError("--max-alloc-regression-pct cannot compare truncated profiles")
+    warnings = [f"{key} differs: {baseline[key]} -> {candidate[key]}" for key in PROFILE_ENVIRONMENT
+                if baseline[key] != candidate[key]]
+    for label, profile in (("baseline", baseline), ("candidate", candidate)):
+        warnings.extend(f"{label} is {key}" for key in PROFILE_FLAGS if profile[key])
+    metrics = {}
+    for key in PROFILE_METRICS:
+        before, after = baseline[key], candidate[key]
+        if before is None or after is None:
+            continue
+        # Subtract the decimal values as written before converting the result to a JSON number.
+        delta = Decimal(str(after)) - Decimal(str(before))
+        pct = float(100 * delta / Decimal(str(before))) if before > 0 else None
+        change = int(delta) if isinstance(before, int) and isinstance(after, int) else float(delta)
+        metrics[key] = dict(baseline=before, candidate=after, delta=change, pctChange=pct)
+    violations = []
+    for key, limit in (("meanMs", args.max_mean_regression_pct), ("p95Ms", args.max_p95_regression_pct),
+                       ("allocatedBytesPerTick", args.max_alloc_regression_pct)):
+        if limit is None:
+            continue
+        if not math.isfinite(limit) or limit < 0:
+            raise ValueError(f"{key}: expected a finite, non-negative regression budget")
+        if not baseline["actualSampleTicks"] or not candidate["actualSampleTicks"] or key not in metrics:
+            raise ValueError(f"{key}: budget requires samples and measurements in both profiles")
+        metric = metrics[key]
+        # With a zero baseline any positive increase exceeds a finite percentage budget.
+        pct = metric["pctChange"]
+        if (metric["delta"] > 0 if pct is None else pct > limit):
+            violations.append(dict(metric=key, pctChange=pct, maxRegressionPct=limit))
+    output = json.dumps(dict(metrics=metrics, warnings=warnings, budgetViolations=violations,
+                             regression=bool(violations)), allow_nan=False)
+    for warning in warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+    print(output)
+    return 1 if violations else 0
+
+
 def run_summary(directory, session):
     seq = int(directory.name)
     reply = read_json(directory / "live.json")
@@ -1145,14 +1226,17 @@ def run_summary(directory, session):
                     restartRequired=reply.get("restartRequired", False), exitCode=2, status=None,
                     tests=[test["id"] for test in data.get("tests", [])], counts=data.get("counts", {}),
                     wallTimeSeconds=None, applied=data.get("applied", {}), held=data.get("held"),
-                    failures=run_failures(data.get("tests", [])))
+                    profileMeanMs=None, profileP95Ms=None, failures=run_failures(data.get("tests", [])))
     result = read_json(directory / "horizonqa-result.json")
     if result["launchId"] != f"{session}-{seq}":
         raise ValueError(f"{directory}: mismatched run identifiers")
     tests = data["tests"]
+    profile_path = directory / "profile.json"
+    profile = read_json(profile_path) if profile_path.is_file() else None
     return dict(seq=seq, tests=[test["id"] for test in tests], exitCode=data["exitCode"], status=result["status"],
                 counts=data["counts"], wallTimeSeconds=result["wallTimeSeconds"], applied=data["applied"],
-                held=data["held"], failures=run_failures(tests))
+                held=data["held"], profileMeanMs=profile["meanMs"] if profile is not None else None,
+                profileP95Ms=profile["p95Ms"] if profile is not None else None, failures=run_failures(tests))
 
 
 def run_failures(tests):
@@ -1176,6 +1260,11 @@ def history(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    comparison = commands.add_parser("compare", help="Compare two tick profile artifacts offline")
+    comparison.add_argument("baseline", type=Path)
+    comparison.add_argument("candidate", type=Path)
+    for metric in ("mean", "p95", "alloc"):
+        comparison.add_argument(f"--max-{metric}-regression-pct", type=float, metavar="PCT")
     experiments = commands.add_parser("history", help="Summarize completed runs in a live or stopped session")
     experiments.add_argument("--session-dir", type=Path, required=True)
     for name in ("start", "restart", "run", "shared-run", "status", "stop", "wait", "pause", "resume", "step", "inspect",
@@ -1220,6 +1309,8 @@ def main():
                                help="Disable automatic -XX:+AllowEnhancedClassRedefinition")
         if name == "run" or shared:
             command.add_argument("--tests", action="append", default=[])
+            command.add_argument("--profile-warmup", type=int, default=0, metavar="N")
+            command.add_argument("--profile-samples", type=int, metavar="N")
         if name == "run":
             command.add_argument("--no-compile", action="store_true")
             command.add_argument("--keep-on-failure", action="store_true")
@@ -1252,6 +1343,8 @@ def main():
             command.add_argument("--keep-runtime-files", action="store_true", help="Keep the game and classpath directories")
     args = parser.parse_args()
     try:
+        if args.command == "compare":
+            return compare(args)
         if args.command == "history":
             return history(args)
         if args.command == "start":

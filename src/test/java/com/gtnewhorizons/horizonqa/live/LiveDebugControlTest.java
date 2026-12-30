@@ -29,12 +29,14 @@ import com.google.gson.JsonObject;
 import com.gtnewhorizons.horizonqa.CommonProxy;
 import com.gtnewhorizons.horizonqa.HorizonQAMod;
 import com.gtnewhorizons.horizonqa.api.GameTestHelper;
+import com.gtnewhorizons.horizonqa.api.TickProfile;
 import com.gtnewhorizons.horizonqa.internal.GameTestCatalog;
 import com.gtnewhorizons.horizonqa.internal.GameTestInstance;
 import com.gtnewhorizons.horizonqa.internal.GameTestRegistry;
 import com.gtnewhorizons.horizonqa.internal.GameTestRunner;
 import com.gtnewhorizons.horizonqa.internal.HeldCells;
 import com.gtnewhorizons.horizonqa.internal.TestCell;
+import com.gtnewhorizons.horizonqa.live.profile.TickProfiler;
 
 public class LiveDebugControlTest {
 
@@ -252,30 +254,51 @@ public class LiveDebugControlTest {
 
     @Test
     public void breakpointPausesAtNextBoundaryAndResumeClearsReason() throws Exception {
-        GameTestInstance instance = new GameTestInstance(null, 0, 0, 0);
-        new GameTestHelper(instance, null, 0, 0, 0).liveBreakpoint("chest filled");
-        assertFalse(LiveGate.isPaused());
-        GameTestRunner.handleTickEnd();
-        assertFalse(LiveGate.isPaused());
-        assertFalse(LiveGate.beforeTick(null));
-        JsonObject status = dispatch("status", "{}").getAsJsonObject("data");
-        assertEquals(
-            "PAUSED",
-            status.get("state")
-                .getAsString());
-        assertEquals(
-            "chest filled",
-            status.get("breakpoint")
-                .getAsString());
+        TickProfile profile = TickProfiler.start(
+            "test",
+            0,
+            2,
+            () -> folder.getRoot()
+                .toPath()
+                .resolve("profile.json")
+                .toFile());
+        try {
+            long start = TickProfiler.beforeServerTick();
+            GameTestInstance instance = new GameTestInstance(null, 0, 0, 0);
+            new GameTestHelper(instance, null, 0, 0, 0).liveBreakpoint("chest filled");
+            assertFalse(LiveGate.isPaused());
+            GameTestRunner.handleTickEnd();
+            TickProfiler.afterServerTick(start);
+            assertFalse(LiveGate.isPaused());
+            assertFalse(LiveGate.beforeTick(null));
+            JsonObject status = dispatch("status", "{}").getAsJsonObject("data");
+            assertEquals(
+                "PAUSED",
+                status.get("state")
+                    .getAsString());
+            assertEquals(
+                "chest filled",
+                status.get("breakpoint")
+                    .getAsString());
+            assertEquals(
+                1,
+                status.get("tick")
+                    .getAsInt());
+            dispatch("resume", "{}");
+            assertTrue(LiveGate.beforeTick(null));
+            assertFalse(
+                dispatch("status", "{}").getAsJsonObject("data")
+                    .has("breakpoint"));
+        } finally {
+            TickProfiler.finish(profile);
+        }
+        assertTrue(
+            profile.result()
+                .interrupted());
         assertEquals(
             1,
-            status.get("tick")
-                .getAsInt());
-        dispatch("resume", "{}");
-        assertTrue(LiveGate.beforeTick(null));
-        assertFalse(
-            dispatch("status", "{}").getAsJsonObject("data")
-                .has("breakpoint"));
+            profile.result()
+                .actualSampleTicks());
     }
 
     @Test

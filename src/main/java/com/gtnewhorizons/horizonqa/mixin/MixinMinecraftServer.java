@@ -16,6 +16,7 @@ import com.gtnewhorizons.horizonqa.HorizonQAProperties;
 import com.gtnewhorizons.horizonqa.internal.GameTestRunner;
 import com.gtnewhorizons.horizonqa.internal.ReportedRun;
 import com.gtnewhorizons.horizonqa.live.LiveGate;
+import com.gtnewhorizons.horizonqa.live.profile.TickProfiler;
 import com.gtnewhorizons.horizonqa.world.GameTestWorldType;
 
 @Mixin(MinecraftServer.class)
@@ -31,7 +32,12 @@ public abstract class MixinMinecraftServer {
             int multiplier = LiveGate.limit(GameTestRunner.tickMultiplier());
             for (int tick = 0; tick < multiplier; tick++) {
                 if (tick > 0 && !LiveGate.beforeTick(server)) break;
-                server.tick();
+                long startNanos = TickProfiler.beforeServerTick();
+                try {
+                    server.tick();
+                } finally {
+                    TickProfiler.afterServerTick(startNanos);
+                }
                 if (LiveGate.limit(GameTestRunner.tickMultiplier()) < multiplier) {
                     break;
                 }
