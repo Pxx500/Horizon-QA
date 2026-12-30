@@ -6,10 +6,26 @@ import java.lang.reflect.Method;
 import org.apache.commons.lang3.reflect.FieldUtils;
 import org.lwjgl.opengl.Display;
 
-/** Native resizing of the main window. The normal event loop observes the resulting OS event */
+import com.gtnewhorizons.horizonqa.HorizonQAProperties;
+import com.gtnewhorizons.horizonqa.HorizonQAProperties.WindowMode;
+
+/** Controls main window visibility and size through the active native backend. */
 public final class LwjglWindow {
 
     private LwjglWindow() {}
+
+    /** Register before Forge creates the display, while SDL can still suppress initial activation. */
+    public static void prepare() {
+        if (managesVisibility()) SdlInput.prepareWindow();
+    }
+
+    static void setHumanHandoff(boolean human) {
+        if (managesVisibility()) SdlInput.setWindowVisible(human);
+    }
+
+    private static boolean managesVisibility() {
+        return HorizonQAProperties.clientWindowMode() == WindowMode.HIDDEN && LwjglInput.usesSdl();
+    }
 
     public static void validateSize(int width, int height) {
         if (width <= 0 || height <= 0) throw new IllegalArgumentException("Window dimensions must be positive");

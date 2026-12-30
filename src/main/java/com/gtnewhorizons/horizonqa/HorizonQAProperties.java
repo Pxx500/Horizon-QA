@@ -9,13 +9,21 @@ import java.util.Properties;
 
 import com.github.bsideup.jabel.Desugar;
 import com.gtnewhorizons.horizonqa.internal.MultiplayerFiles;
+import com.gtnewhorizons.horizonqa.internal.RunScope;
 
 public final class HorizonQAProperties {
 
+    /** Private directory for one supervised live process. */
+    public static final String LIVE_DIR_PROPERTY = "horizonqa.live.dir";
     public static final String MODE_PROPERTY = "horizonqa.mode";
     public static final String CLIENT_PROPERTY = "horizonqa.client";
     public static final String MANUAL_SESSION_PROPERTY = "horizonqa.manualSession";
+    public static final String CLIENT_WINDOW_PROPERTY = "horizonqa.client.window";
     public static final String CLIENT_SOUND_PROPERTY = "horizonqa.client.sound";
+    public static final String CLIENT_WORLD_SEED_PROPERTY = "horizonqa.client.worldSeed";
+    public static final String CLIENT_WORLD_TYPE_PROPERTY = "horizonqa.client.worldType";
+    public static final String CLIENT_GAME_MODE_PROPERTY = "horizonqa.client.gameMode";
+    public static final String CLIENT_STRUCTURES_PROPERTY = "horizonqa.client.structures";
     public static final String WORLD_PROPERTY = "horizonqa.world";
     public static final String AUTO_RUN_PROPERTY = "horizonqa.autoRun";
     public static final String STOP_SERVER_PROPERTY = "horizonqa.stopServer";
@@ -56,6 +64,16 @@ public final class HorizonQAProperties {
         return MultiplayerFiles.client() || clientTestsEnabled() && manualSessionId().isEmpty();
     }
 
+    /** Initial SDL window state. Automated clients start hidden unless explicitly configured. */
+    public static WindowMode clientWindowMode() {
+        return PARSED.clientWindowMode();
+    }
+
+    public enum WindowMode {
+        NORMAL,
+        HIDDEN
+    }
+
     /** Explicit laboratory selector, using the same namespace:Holder.method identity as test discovery. */
     public static String manualSessionId() {
         return manualSessionId(System.getProperty(MANUAL_SESSION_PROPERTY));
@@ -68,6 +86,37 @@ public final class HorizonQAProperties {
     /** Enables configured sound levels in otherwise silent automated client sessions without changing saved options */
     public static boolean clientSoundEnabled() {
         return Boolean.getBoolean(CLIENT_SOUND_PROPERTY);
+    }
+
+    /** Returns the requested live session directory, or an empty string when disabled. */
+    public static String liveDir() {
+        return System.getProperty(LIVE_DIR_PROPERTY, "")
+            .trim();
+    }
+
+    /** Whether the supervisor requested a persistent test session. */
+    public static boolean isLiveMode() {
+        return !liveDir().isEmpty();
+    }
+
+    public static long clientWorldSeed() {
+        return PARSED.clientWorldSeed();
+    }
+
+    public static String clientWorldType() {
+        return PARSED.clientWorldType();
+    }
+
+    public static String clientGameMode() {
+        return PARSED.clientGameMode();
+    }
+
+    public static boolean clientStructuresEnabled() {
+        return PARSED.clientStructuresEnabled();
+    }
+
+    public static boolean hasExplicitClientWorldSettings() {
+        return PARSED.hasExplicitClientWorldSettings();
     }
 
     public static Mode mode() {
@@ -250,14 +299,20 @@ public final class HorizonQAProperties {
 
     /** Directory for files written by one test, next to the JUnit report */
     public static File artifactDirectory(String testId) {
-        return artifactDirectory(junitReportFile(), testId);
+        File root = RunScope.activeArtifactsRoot();
+        return root == null ? artifactDirectory(junitReportFile(), testId) : new File(root, artifactName(testId));
     }
 
     static File artifactDirectory(File junitReport, String testId) {
         return new File(
             junitReport.getAbsoluteFile()
                 .getParentFile(),
-            "artifacts/" + testId.replaceAll("[^a-zA-Z0-9._-]", "_"));
+            "artifacts/" + artifactName(testId));
+    }
+
+    /** Converts a test id or profile name to a safe artifact path component. */
+    public static String artifactName(String name) {
+        return name.replaceAll("[^a-zA-Z0-9._-]", "_");
     }
 
     public static File statusReportFile() {
@@ -348,6 +403,32 @@ public final class HorizonQAProperties {
         BooleanParseResult client = parseStrictBoolean(CLIENT_PROPERTY, properties.getProperty(CLIENT_PROPERTY), false);
         if (client.issue() != null) issues.add(client.issue());
 
+        String rawClientWorldSeed = properties.getProperty(CLIENT_WORLD_SEED_PROPERTY);
+        LongParseResult clientWorldSeed = parseLongProperty(CLIENT_WORLD_SEED_PROPERTY, rawClientWorldSeed, 0L);
+        if (clientWorldSeed.issue() != null) issues.add(clientWorldSeed.issue());
+
+        String rawClientWorldType = properties.getProperty(CLIENT_WORLD_TYPE_PROPERTY);
+        String clientWorldType = parseNonBlankProperty(
+            CLIENT_WORLD_TYPE_PROPERTY,
+            rawClientWorldType,
+            "flat",
+            "expected a WorldType name",
+            issues);
+
+        String rawClientGameMode = properties.getProperty(CLIENT_GAME_MODE_PROPERTY);
+        String clientGameMode = parseClientGameMode(rawClientGameMode, issues);
+
+        String rawClientStructures = properties.getProperty(CLIENT_STRUCTURES_PROPERTY);
+        BooleanParseResult clientStructures = parseStrictBoolean(
+            CLIENT_STRUCTURES_PROPERTY,
+            rawClientStructures,
+            false);
+        if (clientStructures.issue() != null) issues.add(clientStructures.issue());
+
+        boolean explicitClientWorldSettings = rawClientWorldSeed != null || rawClientWorldType != null
+            || rawClientGameMode != null
+            || rawClientStructures != null;
+
         String rawMode = properties.getProperty(MODE_PROPERTY);
         ModeParseResult mode = parseMode(rawMode);
         if (mode.issue() != null) {
@@ -355,8 +436,10 @@ public final class HorizonQAProperties {
         }
 
         String rawWorld = properties.getProperty(WORLD_PROPERTY);
-        boolean integrated = client.value()
-            || !manualSessionId(properties.getProperty(MANUAL_SESSION_PROPERTY)).isEmpty();
+        boolean manual = !manualSessionId(properties.getProperty(MANUAL_SESSION_PROPERTY)).isEmpty();
+        boolean integrated = client.value() || manual;
+        boolean automated = !manual && (client.value() || MultiplayerFiles.client());
+        WindowMode window = parseWindowMode(properties.getProperty(CLIENT_WINDOW_PROPERTY), automated, issues);
         WorldPolicy defaultWorld = mode.mode() == Mode.CI && !integrated ? WorldPolicy.VOID : WorldPolicy.NORMAL;
         WorldPolicyParseResult world = parseWorldPolicy(rawWorld, defaultWorld);
         if (world.issue() != null) {
@@ -447,6 +530,12 @@ public final class HorizonQAProperties {
 
         return new ParsedProperties(
             client.value(),
+            window,
+            clientWorldSeed.value(),
+            clientWorldType,
+            clientGameMode,
+            clientStructures.value(),
+            explicitClientWorldSettings,
             rawMode,
             mode.mode(),
             mode.issue(),
@@ -577,6 +666,89 @@ public final class HorizonQAProperties {
         return new GridOriginParseResult(new GridOrigin(x, y, z), null);
     }
 
+    private static LongParseResult parseLongProperty(String property, String raw, long defaultValue) {
+        if (raw == null) {
+            return new LongParseResult(defaultValue, null);
+        }
+        String value = raw.trim();
+        if (!value.isEmpty()) {
+            try {
+                return new LongParseResult(Long.parseLong(value), null);
+            } catch (NumberFormatException ignored) {
+                // Reported below
+            }
+        }
+        return new LongParseResult(
+            defaultValue,
+            configIssue(
+                "config:" + property,
+                property,
+                "Invalid -D" + property + "=" + renderRawValue(raw) + " (expected a 64-bit integer seed)",
+                true));
+    }
+
+    private static String parseNonBlankProperty(String property, String raw, String defaultValue, String expectation,
+        List<PropertyIssue> issues) {
+        if (raw == null) {
+            return defaultValue;
+        }
+        String value = raw.trim();
+        if (value.isEmpty()) {
+            issues.add(
+                configIssue(
+                    "config:" + property,
+                    property,
+                    "Invalid -D" + property + "=" + renderRawValue(raw) + " (" + expectation + ")",
+                    true));
+            return defaultValue;
+        }
+        return value;
+    }
+
+    private static WindowMode parseWindowMode(String raw, boolean automated, List<PropertyIssue> issues) {
+        if (raw != null) {
+            switch (raw) {
+                case "normal" -> {
+                    return WindowMode.NORMAL;
+                }
+                case "hidden" -> {
+                    return WindowMode.HIDDEN;
+                }
+            }
+            issues.add(
+                configIssue(
+                    "config:" + CLIENT_WINDOW_PROPERTY,
+                    CLIENT_WINDOW_PROPERTY,
+                    "Invalid -D" + CLIENT_WINDOW_PROPERTY
+                        + "="
+                        + renderRawValue(raw)
+                        + " (expected one of: normal, hidden)",
+                    true));
+        }
+        return automated ? WindowMode.HIDDEN : WindowMode.NORMAL;
+    }
+
+    private static String parseClientGameMode(String raw, List<PropertyIssue> issues) {
+        if (raw == null) {
+            return "creative";
+        }
+        switch (raw) {
+            case "creative", "survival", "adventure" -> {
+                return raw;
+            }
+        }
+        issues.add(
+            configIssue(
+                "config:" + CLIENT_GAME_MODE_PROPERTY,
+                CLIENT_GAME_MODE_PROPERTY,
+                "Invalid -D" + CLIENT_GAME_MODE_PROPERTY
+                    + "="
+                    + renderRawValue(raw)
+                    + " (expected one of: creative, survival, adventure)",
+                true));
+        return "creative";
+    }
+
     private static Integer parseInteger(String raw) {
         String value = raw.trim();
         if (value.isEmpty()) {
@@ -602,7 +774,8 @@ public final class HorizonQAProperties {
                 true));
     }
 
-    static SelectorParseResult parseSelectors(String raw) {
+    /** Parses the same selector grammar for startup properties and individual live runs. */
+    public static SelectorParseResult parseSelectors(String raw) {
         return parseSelectors(raw, false);
     }
 
@@ -809,7 +982,9 @@ public final class HorizonQAProperties {
     }
 
     @Desugar
-    record ParsedProperties(boolean clientTests, String rawMode, Mode mode, PropertyIssue modeIssue, String rawWorld,
+    record ParsedProperties(boolean clientTests, WindowMode clientWindowMode, long clientWorldSeed,
+        String clientWorldType, String clientGameMode, boolean clientStructuresEnabled,
+        boolean hasExplicitClientWorldSettings, String rawMode, Mode mode, PropertyIssue modeIssue, String rawWorld,
         WorldPolicy worldPolicy, String rawAutoRun, boolean autoRunTests, String rawStopServer,
         boolean stopServerAfterRun, String rawTurbo, int turboMultiplier, String rawGridOrigin, GridOrigin gridOrigin,
         String rawTests, String selectionMode, boolean preview, boolean selectsAllTests,
@@ -847,7 +1022,7 @@ public final class HorizonQAProperties {
     }
 
     @Desugar
-    record SelectorParseResult(boolean selectsAll, List<TestSelector> selectors, List<PropertyIssue> issues) {
+    public record SelectorParseResult(boolean selectsAll, List<TestSelector> selectors, List<PropertyIssue> issues) {
 
     }
 
@@ -858,6 +1033,11 @@ public final class HorizonQAProperties {
 
     @Desugar
     private record IntegerParseResult(int value, PropertyIssue issue) {
+
+    }
+
+    @Desugar
+    private record LongParseResult(long value, PropertyIssue issue) {
 
     }
 

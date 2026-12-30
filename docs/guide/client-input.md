@@ -78,7 +78,7 @@ scenario.key(Keyboard.KEY_SPACE, ' ')
     .client("search contains b", c -> assertSearchText(c, "b"));
 ```
 
-The keycode is a nonzero LWJGL key constant. Pass `'\0'` for non-text keys. HQA delivers the press with its character, then releases the key and clears held input even if a handler fails or closes the screen. An active GUI is required. The consumer selects focus through its own GUI interactions, such as clicking a text field, and separately asserts the result. This operation does not type whole strings or choose a focused widget. The scenario's `escape()` schedules the same dispatch path on the client thread. World interactions still use `useHeldItem()` and the configured use binding.
+The keycode is a nonzero LWJGL key constant. Pass `'\0'` for non-text keys. HQA delivers the press with its character, then releases the key and clears held input even if a handler fails or closes the screen. An active GUI is required. The consumer selects focus through its own GUI interactions, such as clicking a text field, and separately asserts the result. This operation does not type whole strings or choose a focused widget. The scenario's `escape()` schedules the same dispatch path on the client thread. For world input, use `hold` or `useHeldItem`. You can chain `escape().hold(settings -> settings.keyBindAttack, 25)` to mine immediately after closing a screen. Pausing an integrated live session releases automated bindings until the hold resumes.
 
 ## Dragging from a live target
 
@@ -103,6 +103,22 @@ Use `scenario.scroll(panel, -120)` to scroll a live `ClientTarget` through the v
 
 On lwjgl3ify, synthetic wheel events bypass the user's scroll speed, inversion and discrete scrolling preferences for the duration of dispatch. The settings file is unchanged.
 
+## Aiming and holding controls
+
+`lookAt(helper.pos("target"))` aims from the client player's eyes at the center of a labeled block. The scenario translates the local position by the cell origin. The three-number overload takes absolute world coordinates. Minecraft sends the new rotation through normal movement packets.
+
+```java
+ClientTest.scenario(helper)
+    .lookAt(helper.pos("target"))
+    .hold(settings -> settings.keyBindAttack, 25)
+    .awaitServer("dirt mined", () -> helper.assertBlockPresent(Blocks.air, "target"))
+    .succeed();
+```
+
+`hold` requires a player in a world with no GUI open. The binding selector runs at client START and respects remapped keyboard and mouse controls. The press lasts for the requested number of normal client ticks. Release runs at the following START and the step completes at that tick's END. Allow enough time for both phases in the step budget. Teardown releases held input on failure or timeout.
+
+The runnable `horizonqaexamples:ClientInputTests.walkAndMineDirt` example walks forward for ten ticks, checks the server position and client crosshair, then mines dirt in survival.
+
 ## Using an item from the world
 
 Use `.useHeldItem()` in a scenario to enter a GUI or perform a world interaction through normal input. A fixture may equip the player and prepare their position and aim. The operation requires an active world and player, a held item and no active screen. Missing prerequisites fail with a diagnostic instead of silently closing a screen or choosing an item.
@@ -119,7 +135,7 @@ HQA reads the current use-item keybinding, which may be a mouse button or keyboa
 
 The future completes at client END after release processing. It proves that the input action finished, not that the item use was accepted. A mod may cancel input. Always assert the resulting state separately. These two input phases describe a press/release lifecycle, not a fixed wait for gameplay to finish.
 
-Cleanup clears LWJGL state and Minecraft's cached keybinding state. A test failure invalidates pending work and releases input during client teardown before the next scenario. This action does not provide movement, arbitrary key gestures or continuous item use.
+Cleanup clears LWJGL state and Minecraft's cached keybinding state. A test failure invalidates pending work and releases input during client teardown before the next scenario.
 
 Core has no ModularUI, NEI, or consumer dependency. Resolve controls using the consumer's actual widget tree, visibility and clipping rules. Ambiguous controls must fail before clicking. The generic helper checks screen bounds but cannot infer widget identity or whether a library-specific rectangle is occluded.
 

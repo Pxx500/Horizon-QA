@@ -12,10 +12,14 @@ public final class RunReportWriter {
     private RunReportWriter() {}
 
     public static RunResult write(RunResult result, File junitFile, File statusFile, Logger log) {
+        return write(result, junitFile, statusFile, ReportConfig.fromProperties(), log);
+    }
+
+    public static RunResult write(RunResult result, File junitFile, File statusFile, ReportConfig config, Logger log) {
         RunResult console = writeConsole(result, log);
-        RunResult reported = writeJUnit(console, junitFile, log);
+        RunResult reported = writeJUnit(console, junitFile, config, log);
         try {
-            StatusJsonReporter.write(reported, statusFile);
+            StatusJsonReporter.write(reported, statusFile, config);
             log.info("Status JSON report written to {}", path(statusFile));
             return reported;
         } catch (IOException | RuntimeException | Error e) {
@@ -23,13 +27,13 @@ public final class RunReportWriter {
             log.error("Failed to write status JSON report: {}", e.getMessage());
             RunResult failed = reported.withAdditionalIssue(IssueResult.reporting("status", path(statusFile), e));
             // Preserve the reporting error in JUnit if it is the only surviving artifact
-            return reported == console ? writeJUnit(failed, junitFile, log) : failed;
+            return reported == console ? writeJUnit(failed, junitFile, config, log) : failed;
         }
     }
 
-    private static RunResult writeJUnit(RunResult result, File junitFile, Logger log) {
+    private static RunResult writeJUnit(RunResult result, File junitFile, ReportConfig config, Logger log) {
         try {
-            JUnitXmlReporter.write(result, junitFile);
+            JUnitXmlReporter.write(result, junitFile, config);
             log.info("JUnit XML report written to {}", path(junitFile));
             return result;
         } catch (IOException | RuntimeException | Error e) {

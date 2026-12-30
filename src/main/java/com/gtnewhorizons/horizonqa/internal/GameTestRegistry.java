@@ -1,5 +1,7 @@
 package com.gtnewhorizons.horizonqa.internal;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -11,7 +13,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 import org.apache.logging.log4j.LogManager;
@@ -34,6 +35,7 @@ import com.gtnewhorizons.horizonqa.internal.MethodSourceResolver.ResolvedArgumen
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.Loader;
 import cpw.mods.fml.common.discovery.ASMDataTable;
+import cpw.mods.fml.common.discovery.asm.ASMModParser;
 
 public final class GameTestRegistry {
 
@@ -102,90 +104,148 @@ public final class GameTestRegistry {
     }
 
     static GameTestCatalog discoverTests(ASMDataTable asmData, Predicate<String> modLoaded) {
-        return discoverTests(
-            asmData,
-            modLoaded,
-            HorizonQAProperties.clientAutomationEnabled() && FMLCommonHandler.instance()
-                .getSide()
-                .isClient());
+        return discoverTests(asmData, modLoaded, clientTestsEnabled());
+    }
+
+    private static boolean clientTestsEnabled() {
+        return HorizonQAProperties.clientAutomationEnabled() && FMLCommonHandler.instance()
+            .getSide()
+            .isClient();
     }
 
     static GameTestCatalog discoverTests(ASMDataTable asmData, Predicate<String> modLoaded, boolean clientTests) {
-        DiscoveryCollector collector = new DiscoveryCollector();
-
+        DiscoveryCollector collector = new DiscoveryCollector(asmData);
         if (asmData == null) {
             DiscoveryIssue issue = issue(
                 "discovery:asmData:missing",
                 KIND_DISCOVERY_ERROR,
                 "ASMDataTable not set - cannot discover tests.");
-            collector.issues.add(issue);
+            collector.holderIssues.put("", issue);
             LOG.error(issue.message());
             return publish(collector, Collections.emptySet(), 0);
         }
 
-        Set<ASMDataTable.ASMData> holderAnnotations = asmData.getAll(GameTestHolder.class.getName());
-        if (holderAnnotations == null || holderAnnotations.isEmpty()) {
+        Set<ASMDataTable.ASMData> holders = asmData.getAll(GameTestHolder.class.getName());
+        if (holders == null || holders.isEmpty()) {
             LOG.info("No @GameTestHolder classes found.");
             return publish(collector, Collections.emptySet(), 0);
         }
 
-        Set<ASMDataTable.ASMData> testAnnotations = asmData.getAll(GameTest.class.getName());
-        Set<ASMDataTable.ASMData> methodSourceAnnotations = asmData.getAll(MethodSource.class.getName());
-        List<PendingHolder> pendingHolders = new ArrayList<>();
-        for (ASMDataTable.ASMData holderData : holderAnnotations) {
-            String className = holderData.getClassName();
-            Map<String, Object> metadata = holderData.getAnnotationInfo();
-            HolderRequirements requirements = new HolderRequirements(
-                annotationStrings(metadata, "requiredMods"),
-                annotationBoolean(metadata, "clientOnly", false));
-            collector.requirements.put(className, requirements);
-            List<String> missingMods = missingRequiredMods(requirements.requiredMods(), modLoaded);
-            if (requirements.clientOnly() && !clientTests) {
-                String reason = "Requires a client test run.";
-                if (!missingMods.isEmpty()) reason += " " + missingModReason(missingMods);
-                processUnavailableHolder(
-                    holderData,
-                    testAnnotations,
-                    methodSourceAnnotations,
-                    reason,
-                    collector.excludedClientTests,
-                    collector);
-                continue;
-            }
-            if (!missingMods.isEmpty()) {
-                visitUnloadedOrigins(holderData, testAnnotations, methodSourceAnnotations, collector::addTestOrigin);
-                pendingHolders.add(PendingHolder.missingMods(holderData, missingMods));
-                continue;
-            }
-            try {
-                Class<?> holderClass = Class.forName(className, false, GameTestRegistry.class.getClassLoader());
-                registerHolderOrigins(holderClass, collector);
-                pendingHolders.add(PendingHolder.loaded(holderClass));
-            } catch (ClassNotFoundException | LinkageError e) {
-                DiscoveryIssue issue = issue(
-                    "discovery:holderLoad:" + className,
-                    KIND_DISCOVERY_ERROR,
-                    "Could not load @GameTestHolder class '" + className + "': " + e.getMessage());
-                collector.issues.add(issue);
-                LOG.error("Could not load @GameTestHolder class '{}'", className, e);
-            }
+        for (ASMDataTable.ASMData holder : holders) {
+            discoverAsmHolder(
+                holder,
+                asmData,
+                GameTestRegistry.class.getClassLoader(),
+                modLoaded,
+                clientTests,
+                collector);
         }
+        return finishDiscovery(collector);
+    }
 
-        Set<String> duplicateIds = findDuplicates(collector);
-        for (PendingHolder pending : pendingHolders) {
-            if (pending.holderClass != null) {
-                processHolderClass(pending.holderClass, duplicateIds, collector);
-            } else {
-                processUnavailableHolder(
-                    pending.holderData,
-                    testAnnotations,
-                    methodSourceAnnotations,
-                    missingModReason(pending.missingMods),
-                    collector.validTests,
+    /** Re-runs discovery across surviving startup holders and the current run's changed or dynamic holders. */
+    public static GameTestCatalog discoverLive(GameTestCatalog startupCatalog, Set<String> removedHolderClassNames,
+        Map<String, byte[]> activeHolderBytes) {
+        return discoverLive(
+            startupCatalog,
+            removedHolderClassNames,
+            activeHolderBytes,
+            GameTestRegistry.class.getClassLoader(),
+            Loader::isModLoaded,
+            clientTestsEnabled());
+    }
+
+    static GameTestCatalog discoverLive(GameTestCatalog startupCatalog, Set<String> removedHolderClassNames,
+        Map<String, byte[]> activeHolderBytes, ClassLoader loader, Predicate<String> modLoaded, boolean clientTests) {
+        DiscoveryCollector collector = new DiscoveryCollector(startupCatalog.startupAsmData);
+        if (startupCatalog.startupAsmData != null) {
+            for (ASMDataTable.ASMData holder : startupCatalog.startupAsmData.getAll(GameTestHolder.class.getName())) {
+                String name = holder.getClassName();
+                if (removedHolderClassNames.contains(name) || activeHolderBytes.containsKey(name)) continue;
+                discoverAsmHolder(
+                    holder,
+                    startupCatalog.startupAsmData,
+                    GameTestRegistry.class.getClassLoader(),
+                    modLoaded,
+                    clientTests,
                     collector);
             }
         }
-        return publish(collector, duplicateIds, holderAnnotations.size());
+        for (Map.Entry<String, byte[]> entry : activeHolderBytes.entrySet()) {
+            discoverLoadedHolder(entry.getKey(), entry.getValue(), loader, modLoaded, clientTests, collector);
+        }
+        return finishDiscovery(collector);
+    }
+
+    private static void discoverAsmHolder(ASMDataTable.ASMData holder, ASMDataTable asmData, ClassLoader loader,
+        Predicate<String> modLoaded, boolean clientTests, DiscoveryCollector collector) {
+        String name = holder.getClassName();
+        collector.holderNames.add(name);
+        HolderRequirements requirements = holderRequirements(holder);
+        collector.requirements.put(name, requirements);
+        String unavailable = unavailableReason(requirements, modLoaded, clientTests);
+        if (unavailable != null) {
+            boolean excludedClient = requirements.clientOnly() && !clientTests;
+            processUnavailableHolder(holder, asmData, unavailable, excludedClient, collector);
+            return;
+        }
+        try {
+            registerHolderOrigins(Class.forName(name, false, loader), collector);
+        } catch (ClassNotFoundException | LinkageError failure) {
+            collector.holderLoadFailed(name, failure);
+        }
+    }
+
+    private static HolderRequirements holderRequirements(ASMDataTable.ASMData holder) {
+        Map<String, Object> metadata = holder.getAnnotationInfo();
+        return new HolderRequirements(
+            annotationStrings(metadata, "requiredMods"),
+            annotationBoolean(metadata, "clientOnly", false));
+    }
+
+    private static String unavailableReason(HolderRequirements requirements, Predicate<String> modLoaded,
+        boolean clientTests) {
+        List<String> missingMods = missingRequiredMods(requirements.requiredMods(), modLoaded);
+        String missing = missingMods.isEmpty() ? null : missingModReason(missingMods);
+        if (!requirements.clientOnly() || clientTests) return missing;
+        return missing == null ? "Requires a client test run." : "Requires a client test run. " + missing;
+    }
+
+    /** Checks whether a live holder must stay unlinked on this side or with the installed mods. */
+    public static boolean isGatedHolder(byte[] classBytes) throws IOException {
+        ASMDataTable table = parseHolder(classBytes);
+        for (ASMDataTable.ASMData holder : table.getAll(GameTestHolder.class.getName())) {
+            if (unavailableReason(holderRequirements(holder), Loader::isModLoaded, clientTestsEnabled()) != null)
+                return true;
+        }
+        return false;
+    }
+
+    private static ASMDataTable parseHolder(byte[] bytes) throws IOException {
+        if (bytes == null) throw new IOException("Missing holder bytecode");
+        ASMDataTable table = new ASMDataTable();
+        new ASMModParser(new ByteArrayInputStream(bytes)).sendToTable(table, null);
+        return table;
+    }
+
+    private static void discoverLoadedHolder(String name, byte[] classBytes, ClassLoader loader,
+        Predicate<String> modLoaded, boolean clientTests, DiscoveryCollector collector) {
+        try {
+            ASMDataTable table = parseHolder(classBytes);
+            for (ASMDataTable.ASMData holder : table.getAll(GameTestHolder.class.getName())) {
+                discoverAsmHolder(holder, table, loader, modLoaded, clientTests, collector);
+            }
+        } catch (LinkageError | IOException failure) {
+            collector.holderLoadFailed(name, failure);
+        }
+    }
+
+    private static GameTestCatalog finishDiscovery(DiscoveryCollector collector) {
+        Set<String> duplicateIds = findDuplicates(collector);
+        for (Class<?> holder : collector.pendingHolders) {
+            processHolderClass(holder, duplicateIds, collector);
+        }
+        return publish(collector, duplicateIds, collector.holderNames.size());
     }
 
     private static String missingModReason(List<String> missingMods) {
@@ -203,33 +263,14 @@ public final class GameTestRegistry {
         return missing;
     }
 
-    private static void visitUnloadedOrigins(ASMDataTable.ASMData holderData, Set<ASMDataTable.ASMData> testAnnotations,
-        Set<ASMDataTable.ASMData> methodSourceAnnotations, Consumer<TestOrigin> accept) {
-        Map<String, Object> holderInfo = holderData.getAnnotationInfo();
-        String className = holderData.getClassName();
-        String namespace = annotationString(holderInfo, "value", "");
-        String templatePrefix = annotationString(holderInfo, "templatePrefix", "");
-        if (!validNamespace(namespace) || !validTemplatePrefix(templatePrefix) || testAnnotations == null) {
-            return;
-        }
-        for (ASMDataTable.ASMData testData : testAnnotations) {
-            if (!className.equals(testData.getClassName())) {
-                continue;
-            }
-            String methodName = methodName(testData.getObjectName());
-            String testId = namespace + ":" + simpleClassName(className) + "." + methodName;
-            boolean parameterized = hasMethodAnnotation(methodSourceAnnotations, className, testData.getObjectName());
-            accept.accept(
-                TestOrigin.unloaded(testId, className, className + "#" + testData.getObjectName(), parameterized));
-        }
-    }
-
     private static void registerHolderOrigins(Class<?> holderClass, DiscoveryCollector collector) {
         GameTestHolder holderAnn = holderClass.getAnnotation(GameTestHolder.class);
         if (holderAnn == null) {
             return;
         }
-        for (Method method : holderClass.getDeclaredMethods()) {
+        Method[] methods = holderClass.getDeclaredMethods();
+        collector.pendingHolders.add(holderClass);
+        for (Method method : methods) {
             if (method.getAnnotation(GameTest.class) == null) {
                 continue;
             }
@@ -241,9 +282,10 @@ public final class GameTestRegistry {
         }
     }
 
-    private static void processUnavailableHolder(ASMDataTable.ASMData holderData,
-        Set<ASMDataTable.ASMData> testAnnotations, Set<ASMDataTable.ASMData> methodSourceAnnotations, String skipReason,
-        List<GameTestDefinition> destination, DiscoveryCollector collector) {
+    private static void processUnavailableHolder(ASMDataTable.ASMData holderData, ASMDataTable table, String skipReason,
+        boolean excludedClient, DiscoveryCollector collector) {
+        Set<ASMDataTable.ASMData> testAnnotations = table.getAll(GameTest.class.getName());
+        Set<ASMDataTable.ASMData> methodSourceAnnotations = table.getAll(MethodSource.class.getName());
         Map<String, Object> holderInfo = holderData.getAnnotationInfo();
         String className = holderData.getClassName();
         String namespace = annotationString(holderInfo, "value", "");
@@ -255,7 +297,7 @@ public final class GameTestRegistry {
                 KIND_DISCOVERY_ERROR,
                 "Cannot register unavailable @GameTestHolder '" + className
                     + "': its namespace or templatePrefix is invalid.");
-            collector.issues.add(issue);
+            collector.holderIssues.put(className, issue);
             LOG.warn(issue.message());
             return;
         }
@@ -266,34 +308,35 @@ public final class GameTestRegistry {
                 continue;
             }
             String methodName = methodName(testData.getObjectName());
+            String testId = namespace + ":" + simpleClassName(className) + "." + methodName;
             Map<String, Object> testInfo = testData.getAnnotationInfo();
             String rawTemplate = annotationString(testInfo, "template", "");
             int timeoutTicks = annotationInt(testInfo, "timeoutTicks", 100);
             String batch = annotationString(testInfo, "batch", "");
             boolean required = annotationBoolean(testInfo, "required", true);
             int rotation = annotationInt(testInfo, "rotation", 0);
-            String testId = namespace + ":" + simpleClassName(className) + "." + methodName;
             boolean parameterized = hasMethodAnnotation(methodSourceAnnotations, className, testData.getObjectName());
-            destination.add(
-                parameterized
-                    ? GameTestDefinition.parameterizedSkippedAtDiscovery(
-                        testId,
-                        className,
-                        resolveTemplate(namespace, templatePrefix, rawTemplate, methodName),
-                        timeoutTicks,
-                        batch,
-                        required,
-                        rotation,
-                        skipReason)
-                    : GameTestDefinition.skippedAtDiscovery(
-                        testId,
-                        className,
-                        resolveTemplate(namespace, templatePrefix, rawTemplate, methodName),
-                        timeoutTicks,
-                        batch,
-                        required,
-                        rotation,
-                        skipReason));
+            GameTestDefinition skipped = parameterized
+                ? GameTestDefinition.parameterizedSkippedAtDiscovery(
+                    testId,
+                    className,
+                    resolveTemplate(namespace, templatePrefix, rawTemplate, methodName),
+                    timeoutTicks,
+                    batch,
+                    required,
+                    rotation,
+                    skipReason)
+                : GameTestDefinition.skippedAtDiscovery(
+                    testId,
+                    className,
+                    resolveTemplate(namespace, templatePrefix, rawTemplate, methodName),
+                    timeoutTicks,
+                    batch,
+                    required,
+                    rotation,
+                    skipReason);
+            if (excludedClient) collector.excludedClientTests.add(skipped);
+            else collector.addTestOrigin(TestOrigin.skipped(skipped, className + "#" + testData.getObjectName()));
             skippedCount++;
         }
         LOG.info("Skipped loading @GameTestHolder '{}'. {} ({} test(s) gated).", className, skipReason, skippedCount);
@@ -373,6 +416,9 @@ public final class GameTestRegistry {
         int holderAnnotationCount) {
 
         List<GameTestDefinition> validTests = new ArrayList<>();
+        for (TestOrigin origin : collector.origins) {
+            if (origin.skipped != null && !duplicateIds.contains(origin.testId)) validTests.add(origin.skipped);
+        }
         for (GameTestDefinition def : collector.validTests) {
             if (!duplicateIds.contains(def.getBaseTestId())) {
                 validTests.add(def);
@@ -387,6 +433,7 @@ public final class GameTestRegistry {
         List<InvalidTestDefinition> invalidTests = sortedInvalidTests(collector.invalidTests);
         List<InvalidBatchHook> invalidHooks = sortedInvalidHooks(collector.invalidHooks);
         List<DuplicateTestId> duplicateIdsList = sortedDuplicateIds(collector.duplicateIds);
+        collector.issues.addAll(collector.holderIssues.values());
         List<DiscoveryIssue> issues = sortedIssues(collector.issues);
 
         GameTestCatalog catalog = new GameTestCatalog(
@@ -398,7 +445,9 @@ public final class GameTestRegistry {
             duplicateIdsList,
             issues,
             collector.excludedClientTests,
-            collector.requirements);
+            collector.requirements,
+            collector.startupAsmData,
+            collector.holderIssues);
 
         LOG.info(
             "Discovery complete: {} valid test(s), {} invalid test(s), {} invalid hook(s), {} duplicate id(s)"
@@ -452,9 +501,7 @@ public final class GameTestRegistry {
         Set<String> duplicateIds, DiscoveryCollector collector) {
 
         String intendedTestId = intendedTestId(namespace, clazz, method);
-        if (duplicateIds.contains(intendedTestId)) {
-            return;
-        }
+        if (duplicateIds.contains(intendedTestId)) return;
 
         List<DiscoveryIssue> issues = new ArrayList<>();
         if (namespaceIssue != null) issues.add(namespaceIssue);
@@ -900,25 +947,9 @@ public final class GameTestRegistry {
         return new DiscoveryIssue(id, kind, message);
     }
 
-    private static <T> List<T> immutableList(List<T> source) {
-        return Collections.unmodifiableList(new ArrayList<>(source));
-    }
-
     @Desugar
-    private record PendingHolder(ASMDataTable.ASMData holderData, Class<?> holderClass, List<String> missingMods) {
-
-        static PendingHolder loaded(Class<?> holderClass) {
-            return new PendingHolder(null, holderClass, Collections.emptyList());
-        }
-
-        static PendingHolder missingMods(ASMDataTable.ASMData holderData, List<String> missingMods) {
-            return new PendingHolder(holderData, null, immutableList(missingMods));
-        }
-    }
-
-    @Desugar
-    private record TestOrigin(String testId, Method method, String holderClassName, String sourceRef,
-        boolean parameterized) {
+    record TestOrigin(String testId, Method method, String holderClassName, String sourceRef, boolean parameterized,
+        GameTestDefinition skipped) {
 
         static TestOrigin loaded(String testId, Method method, boolean parameterized) {
             return new TestOrigin(
@@ -927,18 +958,30 @@ public final class GameTestRegistry {
                 method.getDeclaringClass()
                     .getName(),
                 methodSignatureRef(method),
-                parameterized);
+                parameterized,
+                null);
         }
 
-        static TestOrigin unloaded(String testId, String holderClassName, String sourceRef, boolean parameterized) {
-            return new TestOrigin(testId, null, holderClassName, sourceRef, parameterized);
+        static TestOrigin skipped(GameTestDefinition skipped, String sourceRef) {
+            return new TestOrigin(
+                skipped.getBaseTestId(),
+                null,
+                skipped.getHolderClassName(),
+                sourceRef,
+                skipped.isUnresolvedCaseFamily(),
+                skipped);
         }
     }
 
     private static final class DiscoveryCollector {
 
+        final ASMDataTable startupAsmData;
         final List<GameTestDefinition> excludedClientTests = new ArrayList<>();
         final Map<String, HolderRequirements> requirements = new LinkedHashMap<>();
+        final Map<String, DiscoveryIssue> holderIssues = new LinkedHashMap<>();
+        final List<Class<?>> pendingHolders = new ArrayList<>();
+        final List<TestOrigin> origins = new ArrayList<>();
+        final Set<String> holderNames = new HashSet<>();
 
         final Map<String, List<TestOrigin>> testOriginsById = new LinkedHashMap<>();
         final List<GameTestDefinition> validTests = new ArrayList<>();
@@ -949,7 +992,23 @@ public final class GameTestRegistry {
         final List<DuplicateTestId> duplicateIds = new ArrayList<>();
         final List<DiscoveryIssue> issues = new ArrayList<>();
 
+        DiscoveryCollector(ASMDataTable startupAsmData) {
+            this.startupAsmData = startupAsmData;
+        }
+
+        void holderLoadFailed(String name, Throwable failure) {
+            holderIssues.put(
+                name,
+                issue(
+                    "discovery:holderLoad:" + name,
+                    KIND_DISCOVERY_ERROR,
+                    "Could not load @GameTestHolder class '" + name + "': " + failure.getMessage()));
+            LOG.error("Could not load @GameTestHolder class '{}'", name, failure);
+        }
+
         void addTestOrigin(TestOrigin origin) {
+            origins.add(origin);
+            holderNames.add(origin.holderClassName);
             testOriginsById.computeIfAbsent(origin.testId, ignored -> new ArrayList<>())
                 .add(origin);
         }

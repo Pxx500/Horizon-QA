@@ -66,6 +66,19 @@ public final class MultiplayerChestActions {
                 throw new AssertionError("Expected an empty chest on open");
             }
         });
+        MultiplayerClient.registerSync(MultiplayerChestTests.TAKE_APPLE, (client, argument) -> {
+            Minecraft mc = Minecraft.getMinecraft();
+            client.screen(GuiChest.class);
+            mc.playerController.windowClick(mc.thePlayer.openContainer.windowId, 0, 0, 1, mc.thePlayer);
+        });
+        MultiplayerClient.registerSync(MultiplayerChestTests.CHECK_TAKE, (client, argument) -> {
+            client.screen(GuiChest.class);
+            var player = Minecraft.getMinecraft().thePlayer;
+            int actual = MultiplayerChestTests.apples(player.inventory);
+            if (player.openContainer.getSlot(0)
+                .getStack() != null || Integer.parseInt(argument) != actual)
+                throw new AssertionError("Expected empty chest and " + argument + " apples, found " + actual);
+        });
         MultiplayerClient.registerSync(DEPOSIT_APPLE, (client, argument) -> {
             Minecraft mc = Minecraft.getMinecraft();
             ContainerChest chest = (ContainerChest) mc.thePlayer.openContainer;

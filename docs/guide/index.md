@@ -30,6 +30,7 @@ If you have never run a test, start with the [one-block tutorial](../getting-sta
 
 - [Select tests and publish CI reports](ci.md).
 - [Launch isolated games and verify the reports](client-tools.md).
+- [Rerun and debug edited tests without restarting Minecraft](live-testing.md).
 - [Fix missing tests, commands, fixtures or reports](troubleshooting.md).
 - [Trace a failure and reproduce it in the world](debugging.md).
 

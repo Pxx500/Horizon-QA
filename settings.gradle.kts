@@ -22,3 +22,4 @@ plugins {
 
 rootProject.name = "Horizon-QA"
 include(":examples")
+include(":live-agent")

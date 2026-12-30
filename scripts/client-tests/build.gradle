@@ -53,6 +53,7 @@ abstract class RunTests extends DefaultTask {
     @Internal abstract Property<String> getJavaHome()
 
     protected List<String> participants() { [] }
+    protected Map<String, String> freshWorldArguments(Map summary) { [:] }
     protected String participantTask() { null }
     protected String participantPreparationTask() { null }
 
@@ -124,6 +125,7 @@ abstract class RunTests extends DefaultTask {
                 '-Dorg.gradle.daemon': 'false'
             ]
             managedArguments.putAll(multiplayer)
+            managedArguments.putAll(freshWorldArguments(summary))
             if (client.get() || !players.isEmpty()) managedArguments['--mcJvmArgs=-Dhorizonqa.turbo'] = '1'
             if (!client.get()) managedArguments['-PhorizonQaAcceptEula'] = 'true'
             if (horizonQaJar.isPresent()) managedArguments['-PhorizonQaJar'] = horizonQaJar.get()
@@ -680,6 +682,50 @@ class PreparedClientLaunch {
 }
 
 abstract class RunClientTests extends RunTests {
+    @Optional @Input @Option(option = 'world-seed', description = 'Explicit 64-bit seed for a fresh client world')
+    abstract Property<String> getWorldSeed()
+    @Optional @Input @Option(option = 'world-type', description = 'WorldType name for a fresh client world, such as flat, default or RWG')
+    abstract Property<String> getWorldType()
+    @Optional @Input @Option(option = 'game-mode', description = 'Game mode for a fresh client world: creative, survival or adventure')
+    abstract Property<String> getGameMode()
+    @Optional @Input @Option(option = 'structures', description = 'Enable generated structures in a fresh client world')
+    abstract Property<Boolean> getStructures()
+
+    @Override
+    protected Map<String, String> freshWorldArguments(Map summary) {
+        Map<String, String> args = [:]
+        if (worldSeed.isPresent()) {
+            String raw = worldSeed.get().trim()
+            long seed
+            try { seed = Long.parseLong(raw) }
+            catch (NumberFormatException invalid) {
+                throw new GradleException('--world-seed must be a 64-bit integer: ' + worldSeed.get())
+            }
+            args['--mcJvmArgs=-Dhorizonqa.client.worldSeed'] = Long.toString(seed)
+            summary.worldSeed = seed
+        }
+        if (worldType.isPresent()) {
+            String type = worldType.get().trim()
+            if (!type) throw new GradleException('--world-type must be a non-empty WorldType name')
+            args['--mcJvmArgs=-Dhorizonqa.client.worldType'] = type
+            summary.worldType = type
+        }
+        if (gameMode.isPresent()) {
+            String mode = gameMode.get().trim()
+            if (!(mode in ['creative', 'survival', 'adventure'])) {
+                throw new GradleException('--game-mode must be creative, survival or adventure: ' + gameMode.get())
+            }
+            args['--mcJvmArgs=-Dhorizonqa.client.gameMode'] = mode
+            summary.gameMode = mode
+        }
+        if (structures.isPresent()) {
+            boolean enabled = structures.get()
+            args['--mcJvmArgs=-Dhorizonqa.client.structures'] = Boolean.toString(enabled)
+            summary.structures = enabled
+        }
+        return args
+    }
+
     @Override
     @Option(option = 'client-task', description = 'Target RFG client task')
     abstract Property<String> getRuntimeTask()
@@ -749,6 +795,13 @@ tasks.withType(RunTests).configureEach {
 
 tasks.register('runClientTests', RunClientTests) {
     client.set(true)
+    worldSeed.convention(providers.gradleProperty('horizonQaWorldSeed'))
+    worldType.convention(providers.gradleProperty('horizonQaWorldType'))
+    gameMode.convention(providers.gradleProperty('horizonQaGameMode'))
+    structures.convention(providers.gradleProperty('horizonQaStructures').map {
+        if (!(it in ['true', 'false'])) throw new GradleException('horizonQaStructures must be true or false')
+        Boolean.parseBoolean(it)
+    })
     runtimeTask.convention(providers.gradleProperty('horizonQaClientTask').orElse(':runClient'))
     reportDir.convention(providers.gradleProperty('horizonQaClientReportDir'))
 }

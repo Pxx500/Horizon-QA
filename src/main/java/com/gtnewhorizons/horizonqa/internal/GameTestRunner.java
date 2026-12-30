@@ -15,6 +15,7 @@ import org.apache.logging.log4j.LogManager;
 
 import com.gtnewhorizons.horizonqa.HorizonQAProperties;
 import com.gtnewhorizons.horizonqa.api.PlacedStructure;
+import com.gtnewhorizons.horizonqa.live.LiveGate;
 
 public final class GameTestRunner {
 
@@ -135,15 +136,21 @@ public final class GameTestRunner {
     public static void handleTickEnd() {
         ReportedRun.pollAbortRequest();
         GameTestRunner runner = activeRunner();
-        if (runner == null) return;
-        try {
-            runner.doTickEnd();
-            ReportedRun.updateProgress();
-            runner.releaseIfIdle();
-        } catch (RuntimeException | Error e) {
-            runner.abortAfterFailure("Execution failed during the END phase", e);
-            throw e;
+        if (runner != null) {
+            try {
+                runner.doTickEnd();
+                ReportedRun.updateProgress();
+                runner.releaseIfIdle();
+            } catch (RuntimeException | Error e) {
+                runner.abortAfterFailure("Execution failed during the END phase", e);
+                throw e;
+            }
         }
+        LiveGate.onServerTickEnd();
+    }
+
+    public static synchronized boolean isActive() {
+        return activeRunner != null;
     }
 
     public static synchronized boolean isBatchActive() {
@@ -261,7 +268,7 @@ public final class GameTestRunner {
         }
     }
 
-    private void releaseIfIdle() {
+    void releaseIfIdle() {
         if (!running && onFirstTick == null && manualCleanup == null) {
             release();
         }

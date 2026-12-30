@@ -204,6 +204,8 @@ Click once, then wait for the resulting state in a separate step. Async waits re
 
 ## Automated session behavior
 
+Automated SDL clients default to `hidden`, which keeps the main window invisible and non-focusable while preserving the framebuffer. Manual labs default to `normal`. To watch the run, set [`horizonqa.client.window`](../reference/jvm-flags.md#horizonqaclientwindow) to `normal`. Automated clients keep logical game focus while playing and clear it for GUIs. They leave the native cursor alone and ignore physical mouse movement when aiming.
+
 ### World and startup
 
 The supervisor sets `horizonqa.client=true` and `horizonqa.mode=ci` on the client. A direct RFG launch needs a separate `--mcJvmArgs` for each property. An explicit void world, disabled autorun or shutdown, or global turbo other than 1 is rejected. An empty selection fails even with `allowNoTests=true`.

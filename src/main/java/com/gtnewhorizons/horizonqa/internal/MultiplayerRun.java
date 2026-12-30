@@ -9,12 +9,15 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.init.Blocks;
+import net.minecraft.network.NetworkManager;
+import net.minecraft.network.Packet;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.util.ChunkCoordinates;
 import net.minecraft.world.WorldServer;
@@ -22,10 +25,12 @@ import net.minecraft.world.WorldServer;
 import com.gtnewhorizons.horizonqa.HorizonQAMod;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties;
 import com.gtnewhorizons.horizonqa.api.GameTestHelper;
+import com.gtnewhorizons.horizonqa.api.MultiplayerScenario.Action;
 import com.gtnewhorizons.horizonqa.internal.MultiplayerFiles.Reply;
 import com.gtnewhorizons.horizonqa.internal.MultiplayerFiles.Request;
 import com.gtnewhorizons.horizonqa.structure.TemplateException;
 
+import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.Loader;
 import cpw.mods.fml.common.LoaderState;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
@@ -43,6 +48,8 @@ public final class MultiplayerRun {
     private ChunkCoordinates waitingPosition;
     private boolean listening;
     private boolean started;
+    private long nextBarrier;
+    private MultiplayerBarrier barrier;
 
     public MultiplayerRun(Runnable start) {
         if (active != null) throw new IllegalStateException("Multiplayer run already active");
@@ -52,6 +59,15 @@ public final class MultiplayerRun {
         for (String name : players) participants.put(name, new Participant(name, MultiplayerFiles.participant(name)));
         this.start = start;
         active = this;
+    }
+
+    public static void shutdown() {
+        if (active == null) return;
+        if (active.barrier != null) active.barrier.result.cancel(false);
+        FMLCommonHandler.instance()
+            .bus()
+            .unregister(active);
+        active = null;
     }
 
     public static MultiplayerRun current() {
@@ -80,12 +96,43 @@ public final class MultiplayerRun {
     public CompletableFuture<Void> action(SequenceRunner sequence, String player, String action, String argument) {
         MultiplayerFiles.validateActionId(action);
         Objects.requireNonNull(argument, "argument");
+        return action(sequence, player, action, argument, 0);
+    }
+
+    private CompletableFuture<Void> action(SequenceRunner sequence, String player, String action, String argument,
+        long barrierId) {
         player(player);
         return participants.get(player)
-            .action(sequence, action, argument);
+            .action(sequence, action, argument, barrierId);
+    }
+
+    public CompletableFuture<Void> sameTick(SequenceRunner sequence, Map<String, Action> actions) {
+        if (barrier != null) throw new IllegalStateException("A multiplayer barrier is already active");
+        MultiplayerBarrier step = new MultiplayerBarrier(++nextBarrier);
+        for (String name : actions.keySet()) step.arm(
+            player(name).playerNetServerHandler.netManager,
+            name,
+            actions.get(name)
+                .expectedPacket());
+        barrier = step;
+        step.result.whenComplete((unused, failure) -> barrier = null);
+        try {
+            actions.forEach(
+                (name, action) -> action(sequence, name, action.id(), action.argument(), step.id)
+                    .whenComplete(step::reply));
+        } catch (RuntimeException | Error failure) {
+            step.result.completeExceptionally(failure);
+            throw failure;
+        }
+        return step.result;
+    }
+
+    public static boolean pauseAtBarrier(NetworkManager manager, Queue<Packet> packets) {
+        return active != null && active.barrier != null && active.barrier.queueEmpty(manager, packets);
     }
 
     public CompletableFuture<Void> finishCase(GameTestHelper helper) {
+        if (barrier != null) barrier.result.cancel(false);
         List<CompletableFuture<Void>> cleanup = new ArrayList<>();
         for (Participant participant : participants.values()) {
             if (!participant.used) continue;
@@ -94,7 +141,8 @@ public final class MultiplayerRun {
                 participant.finishCase(helper);
                 player(player);
                 cleanup.add(
-                    participant.send("", "", helper.hasFailed(), line -> helper.recordDiagnostic(player + " " + line)));
+                    participant
+                        .send("", "", helper.hasFailed(), line -> helper.recordDiagnostic(player + " " + line), 0));
             } catch (RuntimeException failure) {
                 // One missing participant must not short-circuit cleanup of the other windows
                 CompletableFuture<Void> failed = new CompletableFuture<>();
@@ -119,10 +167,23 @@ public final class MultiplayerRun {
 
     @SubscribeEvent
     public void tick(TickEvent.ServerTickEvent event) {
-        if (event.phase != TickEvent.Phase.END) return;
+        if (event.phase == TickEvent.Phase.START) {
+            if (barrier != null) {
+                try {
+                    barrier.startTick();
+                } catch (IllegalStateException failure) {
+                    barrier.result.completeExceptionally(failure);
+                }
+            }
+            return;
+        }
+        if (barrier != null) barrier.endTick(
+            MinecraftServer.getServer()
+                .getTickCounter());
         if (Files.isRegularFile(
             MultiplayerFiles.directory()
                 .resolve("stop"))) {
+            if (barrier != null) barrier.result.cancel(false);
             MinecraftServer.getServer()
                 .initiateShutdown();
             return;
@@ -167,11 +228,11 @@ public final class MultiplayerRun {
             this.directory = directory;
         }
 
-        CompletableFuture<Void> action(SequenceRunner sequence, String action, String argument) {
+        CompletableFuture<Void> action(SequenceRunner sequence, String action, String argument, long barrierId) {
             // Cancelling another player's action can trigger a fallback after this player's withdrawal.
             if (used) sequence.requireExecuting();
             else sequence.onExecutionEnd(this::withdraw);
-            CompletableFuture<Void> result = send(action, argument, false, ignored -> {});
+            CompletableFuture<Void> result = send(action, argument, false, ignored -> {}, barrierId);
             used = true;
             return result;
         }
@@ -183,13 +244,13 @@ public final class MultiplayerRun {
         }
 
         private CompletableFuture<Void> send(String action, String argument, boolean captureFailure,
-            Consumer<String> diagnostic) {
+            Consumer<String> diagnostic, long barrierId) {
             if (pending != null) throw new IllegalStateException("Client already has an active action: " + name);
             long sequence = sent + 1;
             String id = Long.toString(sequence);
             MultiplayerFiles.publish(
                 MultiplayerFiles.requestFile(directory, sequence),
-                new Request(id, action, argument, captureFailure));
+                new Request(id, action, argument, captureFailure, barrierId));
             sent = sequence;
             pending = new Pending(id, action, new CompletableFuture<>(), diagnostic);
             return pending.result;

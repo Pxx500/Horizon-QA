@@ -22,17 +22,6 @@ final class TestCellScanner {
         GridSweeper.clear(world, minX, minY, minZ, maxX, maxY, maxZ);
     }
 
-    static void preClearWithMargin(WorldServer world, int cellMinX, int cellMinY, int cellMinZ, int cellMaxX,
-        int cellMaxY, int cellMaxZ) {
-        int minX = cellMinX - OUTER_MARGIN;
-        int minY = Math.max(0, cellMinY - OUTER_MARGIN);
-        int minZ = cellMinZ - OUTER_MARGIN;
-        int maxX = cellMaxX + OUTER_MARGIN;
-        int maxY = cellMaxY + OUTER_MARGIN;
-        int maxZ = cellMaxZ + OUTER_MARGIN;
-        GridSweeper.clear(world, minX, minY, minZ, maxX, maxY, maxZ);
-    }
-
     static void registerIsolationCheck(GameTestInstance inst, WorldServer world, int cellMinX, int cellMinY,
         int cellMinZ, int cellMaxX, int cellMaxY, int cellMaxZ, int tmplMinX, int tmplMinY, int tmplMinZ, int tmplMaxX,
         int tmplMaxY, int tmplMaxZ, boolean hasTemplate) {

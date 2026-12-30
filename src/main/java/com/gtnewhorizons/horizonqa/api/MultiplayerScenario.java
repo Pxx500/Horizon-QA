@@ -1,12 +1,15 @@
 package com.gtnewhorizons.horizonqa.api;
 
+import java.util.LinkedHashMap;
 import java.util.Objects;
 import java.util.concurrent.CompletionStage;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 import net.minecraft.entity.player.EntityPlayerMP;
+import net.minecraft.network.Packet;
 
+import com.github.bsideup.jabel.Desugar;
 import com.gtnewhorizons.horizonqa.internal.MultiplayerFiles;
 import com.gtnewhorizons.horizonqa.internal.SequenceRunner;
 import com.gtnewhorizons.horizonqa.internal.SequenceRunner.StepOperation;
@@ -60,6 +63,35 @@ public final class MultiplayerScenario {
             ticks,
             () -> session.action(name, id, argument));
         return this;
+    }
+
+    /**
+     * One participant's client action. When supplied, expectedPacket must be processed between this action's markers.
+     */
+    @Desugar
+    public record Action(EntityPlayerMP player, String id, String argument, Class<? extends Packet> expectedPacket) {
+
+        /** Schedules input without requiring a specific packet type. */
+        public Action(EntityPlayerMP player, String id, String argument) {
+            this(player, id, argument, null);
+        }
+    }
+
+    /**
+     * Dispatches actions to distinct participants and processes their gameplay packets in one server tick.
+     * Each action must complete after sending its input, without waiting for a server response.
+     * The step fails if any client fails or the packets cannot be drained together within 100 ticks.
+     *
+     * @throws IllegalArgumentException for fewer than two actions, duplicate or unknown players, or invalid action IDs
+     */
+    public MultiplayerScenario sameTick(Action... actions) {
+        if (actions.length < 2) throw new IllegalArgumentException("Expected at least two actions");
+        var participants = new LinkedHashMap<String, Action>();
+        for (Action action : actions) {
+            String name = participant(action.player(), action.id(), action.argument());
+            if (participants.put(name, action) != null) throw new IllegalArgumentException("Duplicate client " + name);
+        }
+        return async("same tick " + participants.keySet(), test -> test.sameTick(participants));
     }
 
     /** Retries a client assertion without an argument. */

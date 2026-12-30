@@ -41,6 +41,7 @@ import com.gtnewhorizons.horizonqa.internal.FixtureEntities;
 import com.gtnewhorizons.horizonqa.internal.GameTestInstance;
 import com.gtnewhorizons.horizonqa.internal.RandomBlockTicks;
 import com.gtnewhorizons.horizonqa.internal.SequenceRunner;
+import com.gtnewhorizons.horizonqa.live.LiveGate;
 import com.mojang.authlib.GameProfile;
 
 import cpw.mods.fml.common.Loader;
@@ -213,6 +214,17 @@ public class GameTestHelper {
     /** Adds a diagnostic line to this test's report. Call only from the server test thread */
     public void recordDiagnostic(String message) {
         instance.addDiagnostic(message);
+    }
+
+    /**
+     * Records a diagnostic and asks a private live session to pause after this entire server tick.
+     * The current callback continues. In shared runs and outside live mode only the diagnostic is recorded.
+     *
+     * @param reason description to show in the report and live status
+     */
+    public void liveBreakpoint(String reason) {
+        recordDiagnostic("breakpoint=" + reason);
+        LiveGate.requestBreakpoint(reason);
     }
 
     /**

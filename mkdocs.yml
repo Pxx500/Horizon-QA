@@ -153,6 +153,7 @@ nav:
     - Run and diagnose:
       - Run tests in CI: guide/ci.md
       - Portable test tools: guide/client-tools.md
+      - Live test sessions: guide/live-testing.md
       - Setup troubleshooting: guide/troubleshooting.md
       - Debugging failed tests: guide/debugging.md
   - Reference:

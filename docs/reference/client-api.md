@@ -30,6 +30,9 @@ A `ClientTarget` resolver receives the window currently being observed and runs 
 | `sound(enabled)` | Override effective playback on the client thread, restore the run default at teardown, and leave saved volumes intact |
 | `mobs(enabled)` | Allow or block living mobs except template and helper spawns across scratch-world dimensions on the server thread, remove existing mobs when disabling, and disable again at teardown |
 | `useHeldItem()` | Use the equipped item through its configured world-input binding |
+| `lookAt(pos)` | Aim at the center of a test-local `TestPos`, translated by the cell origin |
+| `lookAt(x, y, z)` | Aim at an absolute world point from the player's eyes |
+| `hold(binding, ticks)` | Resolve a `Function<GameSettings, KeyBinding>` on the client and hold its keyboard key or mouse button for a positive number of client ticks |
 | `awaitScreen(type)` | Wait until the active screen has the requested type |
 | `hover(target)` | Move to a live target and wait for its rendered hit test without pressing a button |
 | `click(target)`, `rightClick(target)`, `shiftClick(target)` | Resolve a live target and hold a left, right or Shift-left press through a rendered frame before release |
@@ -81,6 +84,8 @@ Use `ClientTest` for the session and `client.mainWindow()` for gestures. Return 
 | `screen()` | Real current screen, possibly null, inside a client action |
 | `screen(Class<T>)` | Assert and return its type, with the observed class in failure output |
 | `requestWindowResize(width, height)` | Request a native resize immediately on the client thread. An active click keeps its held input. An active drag aborts immediately. Observe the new dimensions separately |
+| `lookAt(x, y, z)` | Set the player's view toward an absolute world point inside a client callback |
+| `hold(binding, ticks)` | Queue a `KeyBinding` obtained on the client thread with no GUI open. Completes at client END after the release tick |
 | `useHeldItem()` | Press the configured use-item control through normal world input, release it on the next client tick, and complete after processing |
 | `afterTest(Runnable)` | Register client cleanup inside a client action |
 | `capture(checkpoint)` | Await a rendered PNG and obtain its `File` path |
@@ -125,6 +130,24 @@ The server withdraws unread actions as soon as the sequence ends, including on t
 For a failed or timed-out case, inspect JUnit output for each player's last screen, action, pending request and final capture path when a frame is available.
 
 Action IDs must be namespaced and arguments must be non-null. The builder checks these when you schedule the step.
+
+### Same-tick input
+
+Use `sameTick` when two or more players must act before any client sees the result. For example, after both clients see the last apple in a shared chest, each sends a shift-click.
+
+```java
+scenario.sameTick(
+    new MultiplayerScenario.Action(alice, TAKE_APPLE, "", C0EPacketClickWindow.class),
+    new MultiplayerScenario.Action(bob, TAKE_APPLE, "", C0EPacketClickWindow.class))
+    .server("one apple remains across both inventories and the chest", this::checkTotal)
+    .succeed();
+```
+
+Each action takes a distinct player, a registered action ID and a string argument. The optional fourth argument asserts that a packet of that type was processed for that player during the release tick. The step has a 100-server-tick budget. Return from the callback or complete its stage as soon as the input has been sent. Waiting for the server to acknowledge it inside the action would deadlock the barrier. Use a subsequent `await` or `awaitServer` for the resulting state.
+
+Each client sends start and end markers on its gameplay connection. The server holds ordinary inbound packets at each start marker until all end markers arrive. File replies alone cannot release the queues. At the next tick start it releases all participating queues and checks that every end marker was reached by tick end. The order of players within that tick is unspecified. Priority traffic such as keep-alives continues while waiting. A failure, timeout or disconnect releases the queues and fails the step. The same mechanism runs in [CI and live multiplayer](../guide/live-testing.md#live-multiplayer).
+
+### Asynchronous steps
 
 Use `async(label, action)` to start work once or `awaitAsync(label, assertion)` to retry an asynchronous assertion. Both callbacks start on the server thread. Return a stage covering all work in the step. Only one action may be pending per client. For example, to check both views in the same attempt, replace the two sequential waits above with:
 

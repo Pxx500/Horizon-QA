@@ -8,7 +8,11 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 
 import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.settings.GameSettings;
+import net.minecraft.client.settings.KeyBinding;
 
+import com.gtnewhorizons.horizonqa.api.GameTestHelper;
+import com.gtnewhorizons.horizonqa.api.TestPos;
 import com.gtnewhorizons.horizonqa.client.ClientTestRuntime;
 import com.gtnewhorizons.horizonqa.client.FrameCapture;
 import com.gtnewhorizons.horizonqa.client.LwjglInput;
@@ -28,6 +32,7 @@ public final class ClientScenario {
 
     private static final int DEFAULT_TIMEOUT_TICKS = 100;
 
+    private final GameTestHelper helper;
     private final SequenceRunner sequence;
     private final ClientTest session;
     private int defaultTimeout = DEFAULT_TIMEOUT_TICKS;
@@ -36,7 +41,8 @@ public final class ClientScenario {
     private boolean finished;
     private DragStep pendingDrag;
 
-    ClientScenario(SequenceRunner sequence, ClientTest session) {
+    ClientScenario(GameTestHelper helper, SequenceRunner sequence, ClientTest session) {
+        this.helper = helper;
         this.sequence = Objects.requireNonNull(sequence, "sequence");
         this.session = Objects.requireNonNull(session, "session");
     }
@@ -79,6 +85,24 @@ public final class ClientScenario {
      */
     public ClientScenario mobs(boolean enabled) {
         return server("mobs " + enabled, () -> ScratchWorldMobs.INSTANCE.setEnabled(enabled));
+    }
+
+    /** Aims from the player's eyes at the center of a test-local block, including the cell origin. */
+    public ClientScenario lookAt(TestPos pos) {
+        TestPos target = helper.absolute(pos);
+        return lookAt(target.x() + 0.5, target.y() + 0.5, target.z() + 0.5);
+    }
+
+    /** Aims at an absolute world point on the client thread. */
+    public ClientScenario lookAt(double x, double y, double z) {
+        return client("look at " + x + ", " + y + ", " + z, c -> c.lookAt(x, y, z));
+    }
+
+    /** Resolves the keyboard or mouse binding on the client and holds it for the given positive number of ticks. */
+    public ClientScenario hold(Function<GameSettings, KeyBinding> binding, int ticks) {
+        Objects.requireNonNull(binding, "binding");
+        validateTicks(ticks);
+        return async(StepOperation.CLIENT_ACTION, "hold binding for " + ticks + " ticks", c -> c.hold(binding, ticks));
     }
 
     /** Uses the equipped item through its configured world-input binding */

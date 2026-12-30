@@ -43,6 +43,20 @@ The server writes the case reports. For multiplayer, check `clientExitCodes` and
 
 Relative `--runtime-mod` paths start at `--project-root`. For dedicated servers, forward a turbo setting with `--gradle-argument=--mcJvmArgs=-Dhorizonqa.turbo=10`. Integrated clients require global turbo 1.
 
+## Rerun edited tests in a running game
+
+`tools/hqa-live.py` keeps a server, an integrated client or a multiplayer group running and reloads changed classes before each run. It uses `agent/horizonqa-live-agent.jar` from this archive. Start with a new session directory.
+
+```sh
+python3 /path/to/unpacked/tools/hqa-live.py start --session-dir build/live --accept-eula \
+    --server-task :runServer17 --mod-classes build/classes/java/main \
+    --mod-classes build/resources/main --compile-cmd "./gradlew classes"
+python3 /path/to/unpacked/tools/hqa-live.py run --session-dir build/live --tests mymod:StructureTests
+python3 /path/to/unpacked/tools/hqa-live.py stop --session-dir build/live
+```
+
+Verify the final result with a fresh supervised launch. See the [live session guide](https://www.gtnewhorizons.com/Horizon-QA/guide/live-testing/) for clients, multiplayer, FullPack, pausing and inspection.
+
 ## Storage and deadlines
 
 All three tasks default to new directories under the consumer's `build/horizonqa/` and share the storage policy below.

@@ -6,11 +6,29 @@ import static org.junit.Assert.assertThrows;
 import org.junit.Test;
 
 import com.gtnewhorizons.horizonqa.api.GameTestHelper;
+import com.gtnewhorizons.horizonqa.api.TestPos;
 import com.gtnewhorizons.horizonqa.internal.GameTestDefinition;
 import com.gtnewhorizons.horizonqa.internal.GameTestInstance;
 import com.gtnewhorizons.horizonqa.internal.SequenceRunner;
 
 public class ScenarioRegistrationTest {
+
+    @Test
+    public void worldStepsDeferBindingResolutionAndTranslateTheCellOrigin() {
+        var definition = new GameTestDefinition("test:input", null, "", 200, "", true, 0);
+        var helper = new GameTestHelper(new GameTestInstance(definition, 8, 64, -4), null, 8, 64, -4);
+        var sequence = (SequenceRunner) helper.startSequence();
+        var scenario = new ClientScenario(helper, sequence, new ClientTest(helper));
+        assertThrows(IllegalArgumentException.class, () -> scenario.hold(settings -> settings.keyBindJump, 0));
+        scenario.lookAt(TestPos.at(1, 2, 3))
+            .hold(settings -> { throw new AssertionError("Resolved while authoring"); }, 10)
+            .succeed();
+        assertEquals(
+            "look at 9.5, 66.5, -0.5",
+            sequence.stepResults()
+                .get(0)
+                .label());
+    }
 
     @Test
     public void secondSequenceCannotDiscardScheduledChecks() {
@@ -30,7 +48,7 @@ public class ScenarioRegistrationTest {
         var definition = new GameTestDefinition("test:wait", null, "", 200, "", true, 0);
         var helper = new GameTestHelper(new GameTestInstance(definition, 0, 0, 0), null, 0, 0, 0);
         var sequence = (SequenceRunner) helper.startSequence();
-        var scenario = new ClientScenario(sequence, new ClientTest(helper));
+        var scenario = new ClientScenario(helper, sequence, new ClientTest(helper));
 
         assertThrows(IllegalArgumentException.class, () -> scenario.waitTicks(-1));
         assertThrows(IllegalArgumentException.class, () -> scenario.waitTicks(0));
@@ -71,7 +89,7 @@ public class ScenarioRegistrationTest {
             0);
         GameTestHelper helper = new GameTestHelper(new GameTestInstance(definition, 0, 0, 0), null, 0, 0, 0);
         var sequence = (SequenceRunner) helper.startSequence();
-        var scenario = new ClientScenario(sequence, new ClientTest(helper));
+        var scenario = new ClientScenario(helper, sequence, new ClientTest(helper));
         var drag = scenario.drag(ClientTarget.of("slider", window -> null))
             .to(200, 100);
         assertThrows(IllegalStateException.class, scenario::succeed);

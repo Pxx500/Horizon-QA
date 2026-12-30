@@ -109,7 +109,7 @@ public class MultiplayerReplyTest {
             assertTrue(MultiplayerFiles.expired(directory, 1));
             return stalled;
         });
-        sequence.thenExecuteAsync("click", 2, () -> participant.action(sequence, "mod:click", ""))
+        sequence.thenExecuteAsync("click", 2, () -> participant.action(sequence, "mod:click", "", 0))
             .thenSucceed();
     }
 
@@ -171,15 +171,15 @@ public class MultiplayerReplyTest {
         helper.afterTestAsync(30, () -> recovery.stalled);
         // Bob's withdrawal runs first, while he is idle. Cancelling Alice's click then triggers the fallback.
         sequence.thenExecuteAsync("Bob acts first", 5, () -> {
-            var first = recovery.bob.action(sequence, "mod:first", "");
+            var first = recovery.bob.action(sequence, "mod:first", "", 0);
             recovery.bobInbox.reply(recovery.bobInbox.poll(), null, Collections.emptyList());
             recovery.bob.poll("Bob"::equals);
             return first;
         })
             .thenExecuteAsync("Alice times out", 5, () -> {
-                recovery.fallback = recovery.alice.action(sequence, "mod:click", "")
+                recovery.fallback = recovery.alice.action(sequence, "mod:click", "", 0)
                     .handle((value, error) -> null)
-                    .thenCompose(value -> recovery.bob.action(sequence, "mod:fallback", ""));
+                    .thenCompose(value -> recovery.bob.action(sequence, "mod:fallback", "", 0));
                 // Cancelling the step's outer stage must still allow the recovery callback to run.
                 return recovery.fallback.thenRun(() -> {});
             })

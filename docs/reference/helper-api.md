@@ -39,6 +39,7 @@ Use `pos("label")` when a position must be stored or passed to another API. Use 
 | `getTestId()` | Obtain the selected test id including its parameter case suffix |
 | `artifact(String)` | Get the path for a [file the test keeps](../guide/writing-tests.md#keeping-files-from-a-test) |
 | `recordDiagnostic(String)` | Append a report line from the server test thread |
+| `liveBreakpoint(String)` | Record `breakpoint=<reason>` and [pause a live session](../guide/live-testing.md#breakpoints) at the next tick boundary. Ordinary CI and `shared-run` keep running |
 
 For [client scenarios](../guide/client-tests.md), `ClientTest.scenario(helper)` creates the sequence and attaches one session. Register client-thread cleanup with `scenario.afterTest(c -> ...)`. Independent `helper.afterTestAsync(...)` callbacks can coexist with that session.
 

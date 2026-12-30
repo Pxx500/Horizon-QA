@@ -13,6 +13,8 @@ The `tools` ZIP contains the Gradle supervisor and Python report verifier. The s
 | [Dedicated server](#isolated-dedicated-server-runs) | `runServerTests` | `--server-task :runServer` |
 | [Server and separate clients](#isolated-multiplayer-runs) | `runMultiplayerTests` | `--server-task :runServer --client-task :runClient --players Alice,Bob` |
 
+To rerun edited tests without restarting Minecraft, use a [live session](live-testing.md).
+
 ## Get the tools
 
 Download a pinned Maven artifact `com.github.GTNewHorizons:Horizon-QA:<version>:tools@zip` and unpack it.
@@ -94,6 +96,18 @@ When a forced stop is requested successfully, `launch-result.json` records each 
 If launch or preparation throws, `launchError` records the original exception. A later storage cleanup failure is recorded separately as `storageError`.
 
 The pinned Gradle runtime retries transient dependency repository failures up to five attempts, waiting 5, 10, 20 and 40 seconds between attempts. The repository's `gradle.properties` configures this for local builds and CI. Missing artifacts and authentication failures are not retried. This policy does not retry game scenarios or extend launcher deadlines.
+
+## Fresh singleplayer world settings
+
+By default `runClientTests` creates a fresh creative flat scratch world with seed `0` and structures disabled. Override any of these for fresh world generation:
+
+```sh
+./gradlew -p scripts/client-tests runClientTests \
+    --client-task :runFullPack --tests mymod:WorldgenTests.measure \
+    --world-seed=1234567890123456789 --world-type=RWG --game-mode=survival --structures
+```
+
+Use `--world-seed=<long>` (or `-PhorizonQaWorldSeed`), `--world-type=<WorldType>` (or `-PhorizonQaWorldType`, case-insensitive registered name such as `default` or `RWG`), `--game-mode=<creative|survival|adventure>` (or `-PhorizonQaGameMode`), and `--structures` / `--no-structures` (or `-PhorizonQaStructures=true|false`). Use `=` for negative seeds (for example `--world-seed=-42`). Explicit values are recorded in `launch-result.json`.
 
 ## Isolated dedicated-server runs
 

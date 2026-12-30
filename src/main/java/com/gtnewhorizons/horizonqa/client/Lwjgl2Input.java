@@ -131,8 +131,7 @@ final class Lwjgl2Input implements LwjglInput.Backend {
     }
 
     private static void writeMouseEvent(int button, boolean down, int wheelDelta) {
-        ByteBuffer event = buffer(Mouse.class, "readBuffer");
-        event.clear();
+        ByteBuffer event = appendEvent(Mouse.class, Mouse.EVENT_SIZE);
         event.put((byte) button)
             .put((byte) (down ? 1 : 0))
             .putInt(Mouse.getX())
@@ -145,8 +144,7 @@ final class Lwjgl2Input implements LwjglInput.Backend {
     @Override
     public void key(int key, char character, boolean down) {
         LwjglInput.validateKey(key);
-        ByteBuffer event = buffer(Keyboard.class, "readBuffer");
-        event.clear();
+        ByteBuffer event = appendEvent(Keyboard.class, Keyboard.EVENT_SIZE);
         event.putInt(key)
             .put((byte) (down ? 1 : 0))
             .putInt(down ? character : 0)
@@ -163,6 +161,16 @@ final class Lwjgl2Input implements LwjglInput.Backend {
         clear(buffer(Keyboard.class, "keyDownBuffer"));
         buffer(Mouse.class, "readBuffer").limit(0);
         buffer(Keyboard.class, "readBuffer").limit(0);
+    }
+
+    // LWJGL consumes each device's readBuffer via next(). Keep the unread tail before appending.
+    private static ByteBuffer appendEvent(Class<?> device, int size) {
+        ByteBuffer events = buffer(device, "readBuffer");
+        if (events.capacity() - events.remaining() >= size) return events.compact();
+        ByteBuffer expanded = BufferUtils.createByteBuffer(events.capacity() + size);
+        expanded.put(events);
+        set(device, "readBuffer", expanded);
+        return expanded;
     }
 
     private static void clear(ByteBuffer buffer) {

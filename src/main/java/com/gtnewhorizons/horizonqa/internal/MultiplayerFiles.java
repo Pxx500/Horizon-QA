@@ -183,8 +183,14 @@ public final class MultiplayerFiles {
         public final String action;
         public final String argument;
         public final boolean captureFailure;
+        public final long barrier;
 
         public Request(String id, String action, String argument, boolean captureFailure) {
+            this(id, action, argument, captureFailure, 0);
+        }
+
+        Request(String id, String action, String argument, boolean captureFailure, long barrier) {
+            this.barrier = barrier;
             this.captureFailure = captureFailure;
             this.id = id;
             this.action = action;

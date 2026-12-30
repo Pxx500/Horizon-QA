@@ -15,6 +15,7 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties;
 import com.gtnewhorizons.horizonqa.internal.GameTestRunner;
 import com.gtnewhorizons.horizonqa.internal.ReportedRun;
+import com.gtnewhorizons.horizonqa.live.LiveGate;
 import com.gtnewhorizons.horizonqa.world.GameTestWorldType;
 
 @Mixin(MinecraftServer.class)
@@ -26,10 +27,12 @@ public abstract class MixinMinecraftServer {
     @Redirect(method = "run", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/MinecraftServer;tick()V"))
     private void gametest$tickAtTurboRate(MinecraftServer server) {
         try {
-            int multiplier = GameTestRunner.tickMultiplier();
+            if (!LiveGate.beforeTick(server)) return;
+            int multiplier = LiveGate.limit(GameTestRunner.tickMultiplier());
             for (int tick = 0; tick < multiplier; tick++) {
+                if (tick > 0 && !LiveGate.beforeTick(server)) break;
                 server.tick();
-                if (GameTestRunner.tickMultiplier() < multiplier) {
+                if (LiveGate.limit(GameTestRunner.tickMultiplier()) < multiplier) {
                     break;
                 }
             }
@@ -39,6 +42,7 @@ public abstract class MixinMinecraftServer {
             } catch (RuntimeException | Error reportingError) {
                 if (reportingError != crash) crash.addSuppressed(reportingError);
             }
+            if (HorizonQAProperties.isLiveMode()) LiveGate.shutdown("crash", crash.toString());
             throw crash;
         }
     }

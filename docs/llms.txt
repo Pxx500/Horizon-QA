@@ -36,6 +36,7 @@ These Markdown sources track master. For a pinned dependency, use the matching G
 - [Commands](https://raw.githubusercontent.com/GTNewHorizons/Horizon-QA/master/docs/reference/commands.md): In-game discovery, execution and structure export.
 - [CI selection](https://raw.githubusercontent.com/GTNewHorizons/Horizon-QA/master/docs/guide/ci.md): Preview and run exact IDs.
 - [Portable tools](https://raw.githubusercontent.com/GTNewHorizons/Horizon-QA/master/docs/guide/client-tools.md): Isolated launches and report verification.
+- [Live sessions](https://raw.githubusercontent.com/GTNewHorizons/Horizon-QA/master/docs/guide/live-testing.md): Reload edited tests, step ticks and inspect a running game.
 - [JVM properties](https://raw.githubusercontent.com/GTNewHorizons/Horizon-QA/master/docs/reference/jvm-flags.md): Runtime defaults and overrides.
 - [Reports](https://raw.githubusercontent.com/GTNewHorizons/Horizon-QA/master/docs/reference/reports.md): Exit codes, JSON fields, JUnit and timings.
 - [Events](https://raw.githubusercontent.com/GTNewHorizons/Horizon-QA/master/docs/reference/events.md): Event types and logical time.

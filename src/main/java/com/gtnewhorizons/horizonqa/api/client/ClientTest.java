@@ -4,8 +4,13 @@ import java.io.File;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.settings.GameSettings;
+import net.minecraft.client.settings.KeyBinding;
+import net.minecraft.util.Vec3;
 
 import com.gtnewhorizons.horizonqa.api.GameTestHelper;
 import com.gtnewhorizons.horizonqa.client.ClientSession;
@@ -43,7 +48,7 @@ public final class ClientTest {
         ClientTest client = new ClientTest(helper);
         ClientSession.attach(helper, client.session);
         sequence.onExecutionEnd(client.session.operations()::close);
-        return new ClientScenario(sequence, client);
+        return new ClientScenario(helper, sequence, client);
     }
 
     /** Queues an action on the next client END tick. The result completes after the action returns */
@@ -75,6 +80,46 @@ public final class ClientTest {
      */
     public void requestWindowResize(int width, int height) {
         session.requestWindowResize(width, height);
+    }
+
+    /**
+     * Aims from the player's eyes at an absolute world point. Minecraft sends the rotation on its next movement update.
+     *
+     * @throws IllegalStateException    if called outside a client callback or without an active player
+     * @throws IllegalArgumentException if the point is non-finite or coincides with the player's eyes
+     */
+    public void lookAt(double x, double y, double z) {
+        requireClientThread();
+        var player = Minecraft.getMinecraft().thePlayer;
+        if (player == null) throw new IllegalStateException("Aiming requires an active player");
+        Vec3 eye = player.getPosition(1.0F);
+        double dx = x - eye.xCoord;
+        double dy = y - eye.yCoord;
+        double dz = z - eye.zCoord;
+        if (!Double.isFinite(dx) || !Double.isFinite(dy) || !Double.isFinite(dz) || (dx == 0 && dy == 0 && dz == 0))
+            throw new IllegalArgumentException("Invalid look target");
+        float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        float pitch = (float) Math.toDegrees(Math.atan2(-dy, Math.hypot(dx, dz)));
+        player.rotationYaw = yaw;
+        player.prevRotationYaw = yaw;
+        player.rotationYawHead = yaw;
+        player.prevRotationYawHead = yaw;
+        player.rotationPitch = pitch;
+        player.prevRotationPitch = pitch;
+    }
+
+    /**
+     * Presses a keyboard or mouse binding from the client thread for the requested number of normal ticks.
+     * Requires an active world and no GUI. Await completion at client END after release before submitting more input.
+     *
+     * @throws IllegalArgumentException if ticks is not positive
+     */
+    public CompletableFuture<Void> hold(KeyBinding binding, int ticks) {
+        return session.hold(settings -> binding, ticks);
+    }
+
+    CompletableFuture<Void> hold(Function<GameSettings, KeyBinding> binding, int ticks) {
+        return session.hold(binding, ticks);
     }
 
     /**

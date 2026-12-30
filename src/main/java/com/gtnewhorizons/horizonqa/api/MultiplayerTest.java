@@ -1,6 +1,7 @@
 package com.gtnewhorizons.horizonqa.api;
 
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletionStage;
 
 import net.minecraft.entity.player.EntityPlayerMP;
@@ -50,5 +51,9 @@ public final class MultiplayerTest {
      */
     public CompletionStage<Void> action(String player, String action, String argument) {
         return run.action(sequence, player, action, argument);
+    }
+
+    CompletionStage<Void> sameTick(Map<String, MultiplayerScenario.Action> actions) {
+        return run.sameTick(sequence, actions);
     }
 }

@@ -182,11 +182,36 @@ Use `horizonqa.mode=ci`. The client defaults to the required normal world, auto-
 Dedicated servers filter client-only holders before loading. Integrated clients also execute common holders under their original IDs.
 See [Client tests](../guide/client-tests.md) for bootstrap, isolation and runtime prerequisites.
 
+## Fresh client world properties
+
+| Property | Values | Default |
+|---|---|---|
+| `horizonqa.client.worldSeed` | 64-bit integer (`long`) | `0` |
+| `horizonqa.client.worldType` | registered `WorldType` name (`flat`, `default`, `RWG`, ...) | `flat` |
+| `horizonqa.client.gameMode` | `creative` / `survival` / `adventure` | `creative` |
+| `horizonqa.client.structures` | `true` / `false` | `false` |
+
+Configure the newly created singleplayer scratch world for an automatic client launch (equivalent `runClientTests` flags: `--world-seed`, `--world-type`, `--game-mode`, `--structures` / `--no-structures`). An unknown `WorldType` name fails startup and lists the registered types.
+
+## `horizonqa.client.worldCopy`
+
+Set by `hqa-live.py start --client --world-save`. It selects the copy staged for that launch ID, never a path to the original save. It cannot be combined with the fresh world properties. Do not set it directly.
+
+## `horizonqa.client.window`
+
+Accepts `hidden` or `normal`. Automated clients, including live clients, default to `hidden`. Manual labs and ordinary clients default to `normal`.
+
+On lwjgl3ify, `hidden` creates the main SDL window hidden and unfocusable so it retains a drawable framebuffer. `normal` keeps the standard window behavior. LWJGL 2 ignores the window mode. The mode does not change automated input isolation. Use `--mcJvmArgs=-Dhorizonqa.client.window=normal` to watch an automated run.
+
 ## `horizonqa.client.sound`
 
 For manual laboratories, see the separate [lab audio profile](../guide/manual-labs.md#audio-and-gameplay-settings).
 
 Automatic client sessions enabled by `-Dhorizonqa.client=true` silence all sound categories by default. Set `-Dhorizonqa.client.sound=true` to use the configured sound levels as the run default. A scenario can override this with `sound(true)` or `sound(false)`, and teardown restores the run default. The override applies to effective playback levels, including startup, and does not change saved user options or normal interactive gameplay. Pass each property through a separate `--mcJvmArgs` when invoking `runClient`. See [automatic session behavior](../guide/client-tests.md#automated-session-behavior) for isolated options and physical input handling.
+
+## `horizonqa.live.dir`
+
+Unset by default. Opens a live test session in a fresh directory in CI mode. Set `horizonqa.autoRun=false` and `horizonqa.stopServer=false`. An integrated client also requires `horizonqa.client=true`, `horizonqa.world=normal` and `horizonqa.turbo=1`. Dedicated servers reject client mode. Manual sessions are incompatible with live mode. In [live multiplayer](../guide/live-testing.md#live-multiplayer), each JVM uses a separate directory. The launcher prepares the baseline before startup and coordinates `prepare`, `apply` and `abortPrepare` across the server and clients. The server handles `run` and tick controls. Each JVM handles `status` and `stop`. Each run writes its reports and `live.json` under `runs/<sequence>/`.
 
 ## `horizonqa.manualSession`
 

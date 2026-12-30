@@ -3,6 +3,7 @@ package com.gtnewhorizons.horizonqa.client;
 import static org.lwjgl.input.Keyboard.*;
 import static org.lwjgl.sdl.SDLEvents.*;
 import static org.lwjgl.sdl.SDLKeycode.*;
+import static org.lwjgl.sdl.SDLProperties.SDL_SetBooleanProperty;
 import static org.lwjgl.sdl.SDLVideo.*;
 
 import java.lang.reflect.InvocationTargetException;
@@ -17,6 +18,7 @@ import org.lwjgl.sdl.SDL_EventFilter;
 import org.lwjgl.system.JNI;
 import org.lwjgl.system.MemoryStack;
 
+import me.eigenraven.lwjgl3ify.api.DisplayEvents;
 import me.eigenraven.lwjgl3ify.api.InputEvents;
 import me.eigenraven.lwjgl3ify.api.Lwjgl3Aware;
 
@@ -32,6 +34,31 @@ public final class SdlInput {
     private static final ThreadLocal<Boolean> injecting = ThreadLocal.withInitial(() -> false);
 
     private SdlInput() {}
+
+    static void prepareWindow() {
+        // Minimized Windows clients have a 0x0 drawable. Hidden windows retain their framebuffer.
+        DisplayEvents.addPreWindowCreateListener(context -> {
+            int props = context.props();
+            if (!SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FOCUSABLE_BOOLEAN, false)
+                || !SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_MAXIMIZED_BOOLEAN, false)
+                || !SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true)) {
+                throw new IllegalStateException("Cannot configure the SDL test window: " + SDLError.SDL_GetError());
+            }
+        });
+    }
+
+    static void setWindowVisible(boolean visible) {
+        onMainThread(() -> {
+            long window = SDL_GetWindowFromID(mainWindowId());
+            if (window == 0) throw new IllegalStateException("The SDL game window is not open");
+            boolean changed = visible
+                ? SDL_SetWindowFocusable(window, true) && SDL_ShowWindow(window) && SDL_RestoreWindow(window)
+                : SDL_HideWindow(window) && SDL_SetWindowFocusable(window, false);
+            if (!changed) {
+                throw new IllegalStateException("Cannot change SDL window visibility: " + SDLError.SDL_GetError());
+            }
+        });
+    }
 
     private static int currentWindowId() {
         return (Integer) field("org.lwjglx.opengl.Display", "sdlWindowId", null, false);
@@ -293,11 +320,15 @@ public final class SdlInput {
                 }
             }
         };
+        onMainThread(resize);
+    }
+
+    private static void onMainThread(Runnable action) {
         call(
             "me.eigenraven.lwjgl3ify.client.MainThreadExec",
             "runOnMainThread",
             new Class<?>[] { Runnable.class },
-            resize);
+            action);
     }
 
     private static short modifiers() {

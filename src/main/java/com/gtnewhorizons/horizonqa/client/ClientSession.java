@@ -9,9 +9,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.settings.GameSettings;
+import net.minecraft.client.settings.KeyBinding;
 
 import org.lwjgl.opengl.Display;
 
@@ -21,6 +24,7 @@ import com.gtnewhorizons.horizonqa.api.GameTestHelper;
 import com.gtnewhorizons.horizonqa.api.GameTestInfrastructureException;
 import com.gtnewhorizons.horizonqa.client.ClientTaskQueue.Phase;
 import com.gtnewhorizons.horizonqa.internal.FatalErrors;
+import com.gtnewhorizons.horizonqa.live.LiveGate;
 
 /** Owns the active client session, its work queue and teardown */
 public final class ClientSession {
@@ -181,27 +185,56 @@ public final class ClientSession {
     }
 
     public CompletableFuture<Void> useHeldItem() {
+        return hold(settings -> {
+            if (Minecraft.getMinecraft().thePlayer.getHeldItem() == null)
+                throw new IllegalStateException("No item is equipped");
+            return settings.keyBindUseItem;
+        }, 1);
+    }
+
+    static final class HoldProgress {
+
+        private int remaining;
+        private boolean screenOpened;
+
+        HoldProgress(int ticks) {
+            remaining = ticks;
+        }
+
+        boolean advance(boolean screenOpen, Runnable reassert) {
+            if (--remaining == 0) return true;
+            if (screenOpen) screenOpened = true;
+            else if (!screenOpened) reassert.run();
+            return false;
+        }
+    }
+
+    public CompletableFuture<Void> hold(Function<GameSettings, KeyBinding> binding, int ticks) {
+        if (ticks <= 0) throw new IllegalArgumentException("Hold duration must be positive");
+        HoldProgress progress = new HoldProgress(ticks);
         return operations.submit(Phase.START, () -> {
             Minecraft mc = Minecraft.getMinecraft();
-            if (mc.theWorld == null || mc.thePlayer == null) {
-                throw new IllegalStateException("Using a held item requires an active world and player");
-            }
-            if (mc.currentScreen != null) throw new IllegalStateException(
-                "Using a held item requires no active screen, found " + mc.currentScreen.getClass()
-                    .getName());
-            if (mc.thePlayer.getHeldItem() == null) throw new IllegalStateException("No item is equipped");
-            int key = mc.gameSettings.keyBindUseItem.getKeyCode();
-            if (key == 0) throw new IllegalStateException("The use-item control is unbound");
+            if (mc.theWorld == null || mc.thePlayer == null || mc.currentScreen != null)
+                throw new IllegalStateException("Holding a binding requires an active world and player with no screen");
+            KeyBinding control = binding.apply(mc.gameSettings);
+            int key = control.getKeyCode();
+            if (key == 0) throw new IllegalStateException("Unbound control: " + control.getKeyDescription());
             LwjglInput.end();
             LwjglInput.binding(key, true);
             return key;
         })
-            .thenCompose(key -> operations.submit(Phase.START, () -> {
-                LwjglInput.binding(key, false);
-                return null;
-            }))
+            .thenCompose(
+                key -> operations.submitWhenReady(
+                    Phase.START,
+                    () -> progress.advance(
+                        Minecraft.getMinecraft().currentScreen != null,
+                        () -> KeyBinding.setKeyBindState(key, true)),
+                    () -> {
+                        LwjglInput.binding(key, false);
+                        return null;
+                    }))
             .thenCompose(ignored -> operations.submit(Phase.END, () -> {
-                LwjglInput.release();
+                LwjglInput.end();
                 return null;
             }));
     }
@@ -226,6 +259,8 @@ public final class ClientSession {
         ClientSession session = active;
         if (session == null) return;
         session.clientThread = Thread.currentThread();
+        // The frame hook also drives teardown, which must finish even while the world is paused
+        if (!session.closed && phase == Phase.FRAME && LiveGate.isPaused()) return;
         if (phase == Phase.FRAME) session.renderedFrames++;
         if (session.closed) {
             if (phase == Phase.FRAME) session.finish();

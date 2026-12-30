@@ -3,6 +3,8 @@ package com.gtnewhorizons.horizonqa.examples.tests;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.inventory.GuiContainerCreative;
 
+import org.lwjgl.input.Mouse;
+
 import com.gtnewhorizons.horizonqa.api.GameTestHelper;
 import com.gtnewhorizons.horizonqa.api.annotation.GameTest;
 import com.gtnewhorizons.horizonqa.api.annotation.GameTestHolder;
@@ -19,11 +21,16 @@ public final class InventoryClientTests {
                 mc.displayGuiScreen(new GuiContainerCreative(mc.thePlayer));
             })
             .awaitScreen(GuiContainerCreative.class)
+            .client("inventory releases world focus", c -> {
+                if (Minecraft.getMinecraft().inGameHasFocus || Mouse.isGrabbed())
+                    throw new AssertionError("Inventory retained world focus or grabbed the cursor");
+            })
             .capture("inventory")
             .escape()
-            .awaitClient(
-                "inventory closed",
-                c -> { if (c.screen() != null) throw new AssertionError("Screen is still open"); })
+            .awaitClient("inventory closed", c -> {
+                if (c.screen() != null || !Minecraft.getMinecraft().inGameHasFocus || Mouse.isGrabbed())
+                    throw new AssertionError("Expected world focus without a cursor grab");
+            })
             .succeed();
     }
 }

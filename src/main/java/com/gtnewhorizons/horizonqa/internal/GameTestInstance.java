@@ -70,6 +70,7 @@ public class GameTestInstance {
     private int cleanupTicks;
     private Error fatalCleanupFailure;
     private boolean cleaningUp;
+    private Runnable beforeFailureCleanup;
     private final List<String> warnings = new ArrayList<>();
     private final List<String> diagnostics = new ArrayList<>();
     private final TestEventRecorder recorder = new TestEventRecorder();
@@ -136,7 +137,7 @@ public class GameTestInstance {
             Throwable cause = e.getCause();
             FatalErrors.rethrow(cause);
             fail(cause != null ? cause : e);
-        } catch (Exception e) {
+        } catch (IllegalAccessException | RuntimeException | LinkageError e) {
             fail(e);
         }
     }
@@ -290,7 +291,7 @@ public class GameTestInstance {
             // Log4j's extended stack formatter can load mod classes through the wrong classloader
             LOG.error("Caused by:\n{}", ExceptionUtils.getStackTrace(cause));
         }
-        runCleanup();
+        finishFailure();
     }
 
     private void skip(GameTestAssumptionException assumption) {
@@ -314,7 +315,25 @@ public class GameTestInstance {
         failureCause = new GameTestTimeoutException(message, lastAssertion);
         status = GameTestStatus.TIMED_OUT;
         LOG.warn("TIMEOUT  {} - {}", definition.getTestId(), message);
-        runCleanup();
+        finishFailure();
+    }
+
+    void observeFailure(RunOptions options, TestCell cell) {
+        if (options.beforeCleanupObserver() != null) {
+            beforeFailureCleanup = () -> options.beforeCleanupObserver()
+                .accept(this, cell);
+        }
+    }
+
+    private void finishFailure() {
+        try {
+            if (beforeFailureCleanup != null) beforeFailureCleanup.run();
+        } catch (Throwable failure) {
+            FatalErrors.rethrow(failure);
+            LOG.warn("Cannot capture failure state for {}: {}", definition.getTestId(), failure.toString());
+        } finally {
+            runCleanup();
+        }
     }
 
     public void addCleanup(Runnable callback) {
@@ -349,6 +368,7 @@ public class GameTestInstance {
     }
 
     private void runCleanup() {
+        beforeFailureCleanup = null;
         executionTime.finish(isExecutionAborted());
         cleanupTime.start();
         cleaningUp = true;

@@ -7,9 +7,18 @@ plugins {
     id("org.sonarqube") version "7.3.1.8318"
 }
 
+val liveAgentJar = project(":live-agent").layout.buildDirectory.file("libs/horizonqa-live-agent.jar")
+
+tasks.test {
+    dependsOn(":live-agent:jar")
+    inputs.file(liveAgentJar)
+    systemProperty("horizonqa.test.agentJar", liveAgentJar.get().asFile.absolutePath)
+}
+
 val hqaTools = tasks.register<Zip>("hqaTools") {
+    dependsOn(":live-agent:jar")
     group = "build"
-    description = "Package the portable client/server supervisor, report verifier and offline structure checker"
+    description = "Package the portable client/server supervisor, report verifier, offline structure checker and live agent"
     archiveBaseName.set("horizonqa")
     archiveVersion.set(project.version.toString())
     archiveClassifier.set("tools")
@@ -18,12 +27,14 @@ val hqaTools = tasks.register<Zip>("hqaTools") {
     isReproducibleFileOrder = true
     from("scripts") {
         include("client-tests/build.gradle", "client-tests/settings.gradle", "client-test-isolation.init.gradle")
+        include("live-scratch-tests.init.gradle")
         into("scripts")
     }
     from("tools") {
-        include("verify-client-reports.py", "README.md", "__init__.py", "hqa_fixture/*.py")
+        include("hqa-live.py", "verify-client-reports.py", "README.md", "__init__.py", "hqa_fixture/*.py")
         into("tools")
     }
+    from(liveAgentJar) { into("agent") }
     from("LICENSE")
 }
 

@@ -9,6 +9,7 @@ import java.io.File;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.FutureTask;
 
 import org.junit.Rule;
 import org.junit.Test;
@@ -18,11 +19,55 @@ import com.gtnewhorizons.horizonqa.HorizonQAProperties.PropertyIssue;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties.SelectorParseResult;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties.SelectorType;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties.TestSelector;
+import com.gtnewhorizons.horizonqa.internal.RunScope;
 
 public class HorizonQAPropertiesTest {
 
     @Rule
     public TemporaryFolder temporaryFolder = new TemporaryFolder();
+
+    @Test
+    public void activeArtifactsRootIsSharedAcrossThreadsAndRestoredAfterCleanup() throws Exception {
+        String testId = "mymod:Tests.energy[1]";
+        File original = HorizonQAProperties.artifactDirectory(testId);
+        File root = temporaryFolder.newFolder("artifacts");
+        RunScope.setArtifactsRoot(root);
+        try {
+            RunScope.clearArtifactsRoot(new File("other"));
+            FutureTask<File> client = new FutureTask<>(() -> HorizonQAProperties.artifactDirectory(testId));
+            new Thread(client).start();
+            assertEquals(new File(root, "mymod_Tests.energy_1_"), client.get());
+        } finally {
+            RunScope.clearArtifactsRoot(root);
+        }
+        assertEquals(original, HorizonQAProperties.artifactDirectory(testId));
+    }
+
+    @Test
+    public void windowModeFollowsAutomationUnlessExplicitlySet() {
+        Properties p = new Properties();
+        assertEquals(
+            HorizonQAProperties.WindowMode.NORMAL,
+            HorizonQAProperties.parse(p)
+                .clientWindowMode());
+        p.setProperty(HorizonQAProperties.CLIENT_PROPERTY, "true");
+        assertEquals(
+            HorizonQAProperties.WindowMode.HIDDEN,
+            HorizonQAProperties.parse(p)
+                .clientWindowMode());
+        p.setProperty(HorizonQAProperties.MANUAL_SESSION_PROPERTY, "test:Lab.demo");
+        assertEquals(
+            HorizonQAProperties.WindowMode.NORMAL,
+            HorizonQAProperties.parse(p)
+                .clientWindowMode());
+        p.setProperty(HorizonQAProperties.CLIENT_WINDOW_PROPERTY, "hidden");
+        assertEquals(
+            HorizonQAProperties.WindowMode.HIDDEN,
+            HorizonQAProperties.parse(p)
+                .clientWindowMode());
+        p.setProperty(HorizonQAProperties.CLIENT_WINDOW_PROPERTY, "background");
+        assertConfigIssue(HorizonQAProperties.parse(p), HorizonQAProperties.CLIENT_WINDOW_PROPERTY);
+    }
 
     @Test
     public void defaultParsingUsesInteractiveAllTestsAndNoIssues() {
@@ -322,6 +367,47 @@ public class HorizonQAPropertiesTest {
                     HorizonQAProperties.junitReportFile(parsed, temporaryFolder.getRoot()),
                     "mymod:Tests.energy[1]")
                 .toPath());
+    }
+
+    @Test
+    public void parsesFreshClientWorldSettingsAndDefaults() {
+        HorizonQAProperties.ParsedProperties defaults = HorizonQAProperties.parse(new Properties());
+        assertEquals(0L, defaults.clientWorldSeed());
+        assertEquals("flat", defaults.clientWorldType());
+        assertEquals("creative", defaults.clientGameMode());
+        assertFalse(defaults.clientStructuresEnabled());
+        assertFalse(defaults.hasExplicitClientWorldSettings());
+
+        Properties custom = new Properties();
+        custom.setProperty(HorizonQAProperties.CLIENT_WORLD_SEED_PROPERTY, "-9223372036854775800");
+        custom.setProperty(HorizonQAProperties.CLIENT_WORLD_TYPE_PROPERTY, "RWG");
+        custom.setProperty(HorizonQAProperties.CLIENT_GAME_MODE_PROPERTY, "survival");
+        custom.setProperty(HorizonQAProperties.CLIENT_STRUCTURES_PROPERTY, "true");
+        HorizonQAProperties.ParsedProperties parsed = HorizonQAProperties.parse(custom);
+        assertEquals(-9223372036854775800L, parsed.clientWorldSeed());
+        assertEquals("RWG", parsed.clientWorldType());
+        assertEquals("survival", parsed.clientGameMode());
+        assertTrue(parsed.clientStructuresEnabled());
+        assertTrue(parsed.hasExplicitClientWorldSettings());
+        assertTrue(
+            parsed.issues()
+                .isEmpty());
+    }
+
+    @Test
+    public void rejectsInvalidFreshClientWorldSettings() {
+        Properties invalid = new Properties();
+        invalid.setProperty(HorizonQAProperties.CLIENT_WORLD_SEED_PROPERTY, "not-a-seed");
+        invalid.setProperty(HorizonQAProperties.CLIENT_WORLD_TYPE_PROPERTY, "   ");
+        invalid.setProperty(HorizonQAProperties.CLIENT_GAME_MODE_PROPERTY, "hardcore");
+        invalid.setProperty(HorizonQAProperties.CLIENT_STRUCTURES_PROPERTY, "yes");
+        HorizonQAProperties.ParsedProperties parsed = HorizonQAProperties.parse(invalid);
+
+        assertConfigIssue(parsed, HorizonQAProperties.CLIENT_WORLD_SEED_PROPERTY);
+        assertConfigIssue(parsed, HorizonQAProperties.CLIENT_WORLD_TYPE_PROPERTY);
+        assertConfigIssue(parsed, HorizonQAProperties.CLIENT_GAME_MODE_PROPERTY);
+        assertConfigIssue(parsed, HorizonQAProperties.CLIENT_STRUCTURES_PROPERTY);
+        assertTrue(parsed.hasExplicitClientWorldSettings());
     }
 
     private void assertConfigIssue(HorizonQAProperties.ParsedProperties parsed, String property) {

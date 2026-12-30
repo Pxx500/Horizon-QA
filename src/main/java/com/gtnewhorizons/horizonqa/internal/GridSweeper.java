@@ -3,6 +3,7 @@ package com.gtnewhorizons.horizonqa.internal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.player.EntityPlayer;
@@ -10,16 +11,53 @@ import net.minecraft.init.Blocks;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.AxisAlignedBB;
 import net.minecraft.world.ChunkPosition;
+import net.minecraft.world.NextTickListEntry;
 import net.minecraft.world.WorldServer;
 import net.minecraft.world.chunk.Chunk;
 import net.minecraft.world.chunk.NibbleArray;
 import net.minecraft.world.chunk.storage.ExtendedBlockStorage;
 
 import com.gtnewhorizons.horizonqa.api.gt.GTNHGameTestHelper;
+import com.gtnewhorizons.horizonqa.mixin.WorldServerAccessor;
 
-final class GridSweeper {
+public final class GridSweeper {
 
     private GridSweeper() {}
+
+    public static void clearCells(WorldServer world, List<TestCell> cells) {
+        for (TestCell cell : cells) {
+            clearWithMargin(world, cell, true);
+        }
+    }
+
+    static void clearWithMargin(WorldServer world, TestCell cell, boolean notifyClients) {
+        int margin = GameTestGridLayout.INTER_CELL_GAP;
+        clear(
+            world,
+            cell.minX() - margin,
+            cell.minY() - margin,
+            cell.minZ() - margin,
+            cell.maxX() + margin,
+            cell.maxY() + margin,
+            cell.maxZ() + margin,
+            notifyClients);
+    }
+
+    public static void clearEntities(WorldServer world, TestCell cell) {
+        clearEntities(world, cell.minX(), cell.minY(), cell.minZ(), cell.maxX(), cell.maxY(), cell.maxZ());
+    }
+
+    public static boolean isCellEmpty(WorldServer world, TestCell cell) {
+        for (int x = cell.minX(); x <= cell.maxX(); x++) {
+            for (int z = cell.minZ(); z <= cell.maxZ(); z++) {
+                for (int y = Math.max(0, cell.minY()); y <= Math.min(255, cell.maxY()); y++) {
+                    if (world.getBlock(x, y, z) != Blocks.air || world.getTileEntity(x, y, z) != null) return false;
+                }
+            }
+        }
+        return entitiesInRegion(world, cell.minX(), cell.minY(), cell.minZ(), cell.maxX(), cell.maxY(), cell.maxZ())
+            .isEmpty();
+    }
 
     static void clear(WorldServer world, int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
         clear(world, minX, minY, minZ, maxX, maxY, maxZ, false);
@@ -40,17 +78,40 @@ final class GridSweeper {
         int chunkMinZ = minZ >> 4;
         int chunkMaxZ = maxZ >> 4;
 
-        clearEntities(world, minX, minY, minZ, maxX, maxY, maxZ);
-
         for (int cx = chunkMinX; cx <= chunkMaxX; cx++) {
             for (int cz = chunkMinZ; cz <= chunkMaxZ; cz++) {
                 Chunk chunk = world.getChunkFromChunkCoords(cx, cz);
                 clearChunkRegion(chunk, world, cx, cz, minX, minY, minZ, maxX, maxY, maxZ, notifyClients);
             }
         }
+        clearEntities(world, minX, minY, minZ, maxX, maxY, maxZ);
+        clearPendingTicks((WorldServerAccessor) world, minX, minY, minZ, maxX, maxY, maxZ);
     }
 
     private static void clearEntities(WorldServer world, int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+        for (Entity entity : entitiesInRegion(world, minX, minY, minZ, maxX, maxY, maxZ)) {
+            world.removeEntity(entity);
+        }
+    }
+
+    static void clearPendingTicks(WorldServerAccessor world, int minX, int minY, int minZ, int maxX, int maxY,
+        int maxZ) {
+        // getPendingBlockUpdates(chunk, true) also drains ticks outside the cell, including other heights
+        Predicate<NextTickListEntry> inside = tick -> tick.xCoord >= minX && tick.xCoord <= maxX
+            && tick.yCoord >= minY
+            && tick.yCoord <= maxY
+            && tick.zCoord >= minZ
+            && tick.zCoord <= maxZ;
+        world.horizonqa$pendingTicks()
+            .removeIf(inside);
+        world.horizonqa$pendingTickIndex()
+            .removeIf(inside);
+        world.horizonqa$currentTicks()
+            .removeIf(inside);
+    }
+
+    private static List<Entity> entitiesInRegion(WorldServer world, int minX, int minY, int minZ, int maxX, int maxY,
+        int maxZ) {
         AxisAlignedBB selection = AxisAlignedBB
             .getBoundingBox(minX, minY, minZ, (double) maxX + 1.0D, (double) maxY + 1.0D, (double) maxZ + 1.0D);
         List<Entity> toRemove = new ArrayList<>();
@@ -64,9 +125,7 @@ final class GridSweeper {
             }
         }
 
-        for (Entity entity : toRemove) {
-            world.removeEntity(entity);
-        }
+        return toRemove;
     }
 
     private static boolean isEntityInSelection(Entity entity, AxisAlignedBB selection) {

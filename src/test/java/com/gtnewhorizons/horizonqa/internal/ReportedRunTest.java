@@ -9,6 +9,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.io.File;
+import java.io.Reader;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -18,12 +19,18 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
+import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.xpath.XPathFactory;
+
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.w3c.dom.Element;
 
+import com.google.gson.Gson;
+import com.google.gson.JsonObject;
 import com.gtnewhorizons.horizonqa.api.GameTestHelper;
 import com.gtnewhorizons.horizonqa.internal.InvalidBatchHook.HookPhase;
 import com.gtnewhorizons.horizonqa.report.CaseResult;
@@ -142,6 +149,276 @@ public class ReportedRunTest {
             StandardCharsets.UTF_8);
         assertTrue(json.contains("\"selectionMode\": \"manual\""));
         assertTrue(junit.contains("name=\"horizonqa.selectionMode\" value=\"manual\""));
+    }
+
+    @Test
+    public void liveCompletionSeesIdleRunnerAndPreservesPreviousResult() throws Exception {
+        new ReportedRun(GameTestCatalog.empty(), Collections.emptyList(), Collections.emptyList()).start();
+        RunResult previous = ReportedRun.lastResult();
+        assertNotNull(previous);
+        String id = "mod:Suite.pending";
+        List<GameTestDefinition> tests = Collections.singletonList(definition(id, true));
+        File directory = temporaryFolder.newFolder("live");
+        RunOptions options = RunOptions.live(id, false, directory, "session-1", null);
+        List<RunResult> completed = new ArrayList<>();
+        ReportedRun run = new ReportedRun(
+            catalog(tests, Collections.emptyMap(), Collections.emptyMap()),
+            tests,
+            Collections.emptyList(),
+            Collections::emptyList,
+            options,
+            result -> {
+                assertFalse(GameTestRunner.isBatchActive());
+                assertFalse(ReportedRun.requestAbort("already finished"));
+                assertNull(RunScope.activeArtifactsRoot());
+                assertTrue(new File(directory, "TEST-horizonqa.xml").isFile());
+                assertTrue(new File(directory, "horizonqa-result.json").isFile());
+                completed.add(result);
+            },
+            GridSweeper::clearCells,
+            () -> {});
+
+        assertEquals(ReportedRun.StartStatus.STARTED, run.start());
+        assertEquals(new File(directory, "artifacts"), RunScope.activeArtifactsRoot());
+        assertTrue(ReportedRun.requestAbort("cancelled"));
+        GameTestRunner.handleTickStart();
+
+        assertEquals(1, completed.size());
+        assertEquals(
+            2,
+            completed.get(0)
+                .exitCode());
+        assertEquals(
+            "ci",
+            completed.get(0)
+                .mode());
+        assertSame(previous, ReportedRun.lastResult());
+    }
+
+    @Test
+    public void liveSweepRunsAfterHooksAndBeforeReportsAndReleaseEvenOnFailure() throws Exception {
+        RunOptions options = RunOptions.live("mod", false, temporaryFolder.getRoot(), "session-1", null);
+        List<GameTestDefinition> tests = Collections.singletonList(definition("mod:Suite.blocked", true, "cleanup"));
+        GameTestCatalog catalog = catalog(
+            tests,
+            Collections.singletonMap("cleanup", Collections.singletonList(LifecycleHooks.class.getMethod("bFail"))),
+            Collections.singletonMap("cleanup", Collections.singletonList(LifecycleHooks.class.getMethod("restore"))));
+        List<String> calls = LifecycleHooks.calls;
+        List<RunResult> completed = new ArrayList<>();
+        ReportedRun run = new ReportedRun(
+            catalog,
+            tests,
+            Collections.emptyList(),
+            Collections::emptyList,
+            options,
+            result -> {
+                assertNull(RunScope.activeArtifactsRoot());
+                assertFalse(GameTestRunner.isBatchActive());
+                assertFalse(ReportedRun.requestAbort("finished"));
+                assertTrue(
+                    options.junitFile()
+                        .isFile());
+                assertTrue(
+                    options.statusFile()
+                        .isFile());
+                calls.add("complete");
+                completed.add(result);
+            },
+            (world, cells) -> {
+                calls.add("sweep");
+                assertFalse(
+                    options.junitFile()
+                        .isFile());
+                assertFalse(
+                    options.statusFile()
+                        .isFile());
+                throw new IllegalStateException("sweep broke");
+            },
+            () -> {
+                calls.add("release");
+                assertTrue(GameTestRunner.isBatchActive());
+                assertSame(options.artifactsRoot(), RunScope.activeArtifactsRoot());
+            });
+
+        assertEquals(ReportedRun.StartStatus.STARTED, run.start());
+        GameTestRunner.handleTickStart();
+
+        assertEquals(Arrays.asList("fail", "restore", "sweep", "release", "complete"), calls);
+        assertEquals(1, completed.size());
+        List<IssueResult> issues = completed.get(0)
+            .issues();
+        assertEquals(2, issues.size());
+        assertEquals(
+            CaseResult.CLEANUP_ERROR,
+            issues.get(1)
+                .kind());
+        assertTrue(
+            issues.get(1)
+                .message()
+                .contains("sweep broke"));
+        assertNull(ReportedRun.lastResult());
+    }
+
+    @Test
+    public void failedFixturesAreObservedBeforeCleanupAndOnlyTheirSweepAndTicketsAreDeferred() throws Exception {
+        List<String> calls = new ArrayList<>();
+        RunOptions options = RunOptions
+            .live("", true, temporaryFolder.getRoot(), "session-1", null, (instance, cell) -> {
+                calls.add("observe " + cell.testId() + " " + instance.getStatus());
+                throw new IllegalStateException("snapshot unavailable");
+            });
+        List<TestCell> swept = new ArrayList<>();
+        ReportedRun run = new ReportedRun(
+            GameTestCatalog.empty(),
+            Collections.emptyList(),
+            Collections.emptyList(),
+            Collections::emptyList,
+            options,
+            result -> {},
+            (world, cells) -> swept.addAll(cells),
+            () -> calls.add("release"));
+        TestCell pass = new TestCell("mod:Suite.pass", 0, 64, 0, 0, 64, 0, 4, 68, 4);
+        TestCell fail = new TestCell("mod:Suite.fail", 8, 64, 0, 8, 64, 0, 12, 68, 4);
+        GameTestInstance passing = new GameTestInstance(definition(pass.testId(), true), 0, 64, 0);
+        GameTestInstance failing = new GameTestInstance(definition(fail.testId(), false), 8, 64, 0);
+        passing.observeFailure(options, pass);
+        failing.observeFailure(options, fail);
+        passing.start(null);
+        failing.start(null);
+        failing.addCleanup(() -> calls.add("cleanup"));
+        passing.succeed();
+        failing.fail("expected failure");
+        assertTrue(failing.isDone());
+        assertEquals(GameTestStatus.FAILED, failing.getStatus());
+        assertEquals(Arrays.asList("observe mod:Suite.fail FAILED", "cleanup"), calls);
+        List<TestCell> held = run.sweepAndRelease(
+            new ArrayList<>(Arrays.asList(pass, fail)),
+            Arrays.asList(CaseResult.from(passing), CaseResult.from(failing)));
+        assertEquals(Collections.singletonList(fail), held);
+        assertEquals(Collections.singletonList(pass), swept);
+        assertFalse(calls.contains("release"));
+
+        swept.clear();
+        assertTrue(
+            run.sweepAndRelease(
+                new ArrayList<>(Collections.singletonList(pass)),
+                Collections.singletonList(CaseResult.from(passing)))
+                .isEmpty());
+        assertEquals(Collections.singletonList(pass), swept);
+        assertEquals("release", calls.get(2));
+    }
+
+    @Test
+    public void sweepFailureChangesSuccessfulReportsToInfrastructureErrors() throws Exception {
+        RunOptions options = RunOptions.live("", true, temporaryFolder.getRoot(), "session-1", null);
+        List<RunResult> completed = new ArrayList<>();
+        ReportedRun run = new ReportedRun(
+            GameTestCatalog.empty(),
+            Collections.emptyList(),
+            Collections.emptyList(),
+            Collections::emptyList,
+            options,
+            completed::add,
+            (world, cells) -> { throw new IllegalStateException("sweep broke"); },
+            () -> {});
+        assertEquals(ReportedRun.StartStatus.COMPLETED, run.start());
+        RunResult result = completed.get(0);
+        assertEquals(2, result.exitCode());
+        IssueResult issue = result.issues()
+            .get(0);
+        assertEquals(CaseResult.CLEANUP_ERROR, issue.kind());
+        try (Reader reader = Files.newBufferedReader(
+            options.statusFile()
+                .toPath())) {
+            JsonObject status = new Gson().fromJson(reader, JsonObject.class);
+            assertEquals(
+                result.exitCode(),
+                status.get("exitCode")
+                    .getAsInt());
+            assertEquals(
+                1,
+                status.getAsJsonArray("issues")
+                    .size());
+            JsonObject cleanup = status.getAsJsonArray("issues")
+                .get(0)
+                .getAsJsonObject();
+            assertEquals(
+                issue.kind(),
+                cleanup.get("kind")
+                    .getAsString());
+            assertEquals(
+                issue.message(),
+                cleanup.get("message")
+                    .getAsString());
+        }
+        Element suite = DocumentBuilderFactory.newInstance()
+            .newDocumentBuilder()
+            .parse(options.junitFile())
+            .getDocumentElement();
+        assertEquals("1", suite.getAttribute("errors"));
+        assertEquals(
+            Integer.toString(result.exitCode()),
+            XPathFactory.newInstance()
+                .newXPath()
+                .evaluate("properties/property[@name='horizonqa.exitCode']/@value", suite));
+        Element error = (Element) suite.getElementsByTagName("error")
+            .item(0);
+        assertEquals(issue.kind(), error.getAttribute("type"));
+        assertEquals(issue.message(), error.getAttribute("message"));
+    }
+
+    @Test
+    public void ordinaryRunReleasesBeforeReportsAndNeverSweeps() {
+        RunOptions options = RunOptions.fromProperties(false);
+        List<String> calls = new ArrayList<>();
+        ReportedRun run = new ReportedRun(
+            GameTestCatalog.empty(),
+            Collections.emptyList(),
+            Collections.emptyList(),
+            Collections::emptyList,
+            options,
+            null,
+            (world, cells) -> calls.add("sweep"),
+            () -> {
+                calls.add("release");
+                assertFalse(
+                    options.junitFile()
+                        .exists());
+                assertFalse(
+                    options.statusFile()
+                        .exists());
+            });
+        assertEquals(ReportedRun.StartStatus.COMPLETED, run.start());
+        assertEquals(Collections.singletonList("release"), calls);
+        assertEquals(
+            0,
+            ReportedRun.lastResult()
+                .exitCode());
+        assertTrue(
+            options.junitFile()
+                .isFile());
+        assertTrue(
+            options.statusFile()
+                .isFile());
+    }
+
+    @Test
+    public void liveStartupFatalErrorClearsArtifactsAndRunner() {
+        RunOptions options = RunOptions.live("mod", false, temporaryFolder.getRoot(), "session-1", null);
+        ReportedRun run = new ReportedRun(
+            GameTestCatalog.empty(),
+            Collections.emptyList(),
+            Collections.emptyList(),
+            () -> { throw new InternalError("startup"); },
+            options,
+            null,
+            GridSweeper::clearCells,
+            () -> {});
+
+        assertThrows(InternalError.class, run::start);
+        assertNull(RunScope.activeArtifactsRoot());
+        assertFalse(GameTestRunner.isBatchActive());
+        assertFalse(ReportedRun.shutdown());
     }
 
     @Test

@@ -11,10 +11,13 @@ import java.util.Objects;
 import java.util.Set;
 
 import com.github.bsideup.jabel.Desugar;
+import com.google.common.collect.ImmutableMap;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties.SelectorType;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties.TestSelector;
 import com.gtnewhorizons.horizonqa.api.annotation.MethodSource;
 import com.gtnewhorizons.horizonqa.internal.GameTestSelection.SelectionIssue;
+
+import cpw.mods.fml.common.discovery.ASMDataTable;
 
 public final class GameTestCatalog {
 
@@ -24,6 +27,8 @@ public final class GameTestCatalog {
     private final DiscoveryDiagnostics diagnostics;
     private final List<GameTestDefinition> excludedClientTests;
     private final Map<String, HolderRequirements> requirements;
+    final ASMDataTable startupAsmData;
+    final Map<String, DiscoveryIssue> holderIssues;
 
     GameTestCatalog(List<GameTestDefinition> tests, Map<String, List<Method>> beforeBatchMethods,
         Map<String, List<Method>> afterBatchMethods, List<InvalidTestDefinition> invalidTests,
@@ -46,8 +51,30 @@ public final class GameTestCatalog {
         List<InvalidBatchHook> invalidHooks, List<DuplicateTestId> duplicateIds, List<DiscoveryIssue> issues,
         List<GameTestDefinition> excludedClientTests, Map<String, HolderRequirements> requirements) {
 
+        this(
+            tests,
+            beforeBatchMethods,
+            afterBatchMethods,
+            invalidTests,
+            invalidHooks,
+            duplicateIds,
+            issues,
+            excludedClientTests,
+            requirements,
+            null,
+            Collections.emptyMap());
+    }
+
+    GameTestCatalog(List<GameTestDefinition> tests, Map<String, List<Method>> beforeBatchMethods,
+        Map<String, List<Method>> afterBatchMethods, List<InvalidTestDefinition> invalidTests,
+        List<InvalidBatchHook> invalidHooks, List<DuplicateTestId> duplicateIds, List<DiscoveryIssue> issues,
+        List<GameTestDefinition> excludedClientTests, Map<String, HolderRequirements> requirements,
+        ASMDataTable startupAsmData, Map<String, DiscoveryIssue> holderIssues) {
+
         this.excludedClientTests = immutableList(excludedClientTests);
         this.requirements = new LinkedHashMap<>(requirements);
+        this.startupAsmData = startupAsmData;
+        this.holderIssues = ImmutableMap.copyOf(holderIssues);
         this.tests = immutableList(tests);
         this.beforeBatchMethods = immutableHookMap(beforeBatchMethods);
         this.afterBatchMethods = immutableHookMap(afterBatchMethods);
@@ -225,6 +252,47 @@ public final class GameTestCatalog {
 
     public DiscoveryDiagnostics diagnostics() {
         return diagnostics;
+    }
+
+    /** Unrelated startup diagnostics must not hide a valid selection in a live session. */
+    public String discoveryFailure(Set<String> overlayHolders, boolean selectAll, List<TestSelector> selectors) {
+        for (String holder : overlayHolders) {
+            DiscoveryIssue issue = holderIssues.get(holder);
+            if (issue != null) return issue.message();
+        }
+        for (InvalidBatchHook hook : diagnostics.invalidHooks()) {
+            if (overlayHolders.contains(
+                hook.method()
+                    .getDeclaringClass()
+                    .getName())) {
+                return hook.issues()
+                    .get(0)
+                    .message();
+            }
+        }
+        for (InvalidTestDefinition invalid : diagnostics.invalidTests()) {
+            if (selectAll || overlayHolders.contains(
+                invalid.method()
+                    .getDeclaringClass()
+                    .getName())) {
+                return invalid.issues()
+                    .get(0)
+                    .message();
+            }
+        }
+        for (DuplicateTestId duplicate : diagnostics.duplicateIds()) {
+            if (selectAll || !Collections.disjoint(duplicate.holderClassNames(), overlayHolders)) {
+                return "Duplicate test id " + duplicate.testId() + " in " + duplicate.holderClassNames();
+            }
+        }
+        for (TestSelector selector : selectors) {
+            InvalidTestDefinition invalid = matchingInvalid(selector);
+            if (invalid != null) return invalid.issues()
+                .get(0)
+                .message();
+            if (matchesDuplicate(selector)) return "Duplicate test id selected by " + selector.value();
+        }
+        return null;
     }
 
     BatchHooks batchHooks(String batch) {

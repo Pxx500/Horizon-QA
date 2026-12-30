@@ -1,5 +1,6 @@
 package com.gtnewhorizons.horizonqa.mixin;
 
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.renderer.EntityRenderer;
 import net.minecraft.client.settings.GameSettings;
@@ -23,6 +24,16 @@ public abstract class MixinEntityRenderer {
     private void horizonqa$observeScreenDraw(GuiScreen screen, int x, int y, float ticks, Operation<Void> original) {
         original.call(screen, x, y, ticks);
         if (HorizonQAProperties.clientAutomationEnabled()) ClientSession.screenDrawn(screen);
+    }
+
+    @WrapOperation(
+        method = "updateCameraAndRender",
+        at = @At(
+            value = "FIELD",
+            target = "Lnet/minecraft/client/Minecraft;inGameHasFocus:Z",
+            opcode = Opcodes.GETFIELD))
+    private boolean horizonqa$allowMouseLook(Minecraft mc, Operation<Boolean> original) {
+        return !ClientTestRuntime.automationOwnsInput() && original.call(mc);
     }
 
     @WrapOperation(

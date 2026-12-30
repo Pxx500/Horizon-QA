@@ -28,6 +28,9 @@ import com.gtnewhorizons.horizonqa.internal.MultiplayerRun;
 import com.gtnewhorizons.horizonqa.internal.ReportedRun;
 import com.gtnewhorizons.horizonqa.internal.ScratchWorldMobs;
 import com.gtnewhorizons.horizonqa.item.ItemHorizonWand;
+import com.gtnewhorizons.horizonqa.live.LiveClient;
+import com.gtnewhorizons.horizonqa.live.LiveGate;
+import com.gtnewhorizons.horizonqa.live.LiveSession;
 import com.gtnewhorizons.horizonqa.network.HorizonQANetwork;
 import com.gtnewhorizons.horizonqa.report.IssueResult;
 import com.gtnewhorizons.horizonqa.report.RunResult;
@@ -134,6 +137,10 @@ public class CommonProxy {
                 .register(new MultiplayerRun(() -> startTests(null)));
             return;
         }
+        if (HorizonQAProperties.isLiveMode() && !isClientLiveMode()) {
+            startTests(event);
+            return;
+        }
         String laboratory = HorizonQAProperties.manualSessionId();
         if (!laboratory.isEmpty() && FMLCommonHandler.instance()
             .getSide()
@@ -180,7 +187,8 @@ public class CommonProxy {
 
     protected void startTests(FMLServerStartingEvent event) {
         String laboratory = HorizonQAProperties.manualSessionId();
-        if (!laboratory.isEmpty()) {
+        boolean live = HorizonQAProperties.isLiveMode();
+        if (!live && !laboratory.isEmpty()) {
             Method setup = GameTestRegistry.findManualSetup(asmData, laboratory);
             EntityPlayerMP player = (EntityPlayerMP) MinecraftServer.getServer()
                 .getConfigurationManager().playerEntityList.get(0);
@@ -200,11 +208,13 @@ public class CommonProxy {
             return;
         }
         ReportedRun.clearLastResult();
-        if (options.modeIssue() != null) {
-            startupFailure(ciConfigurationIssues());
-            return;
+        if (!live) {
+            if (options.modeIssue() != null) {
+                startupFailure(ciConfigurationIssues());
+                return;
+            }
+            if (options.mode() == HorizonQAProperties.Mode.OFF) return;
         }
-        if (options.mode() == HorizonQAProperties.Mode.OFF) return;
 
         InteractiveTestSession.reset();
 
@@ -212,7 +222,8 @@ public class CommonProxy {
         GameTestCatalog catalog = GameTestRegistry.discoverTests(asmData);
         if (event != null) event.registerServerCommand(new HorizonQACommand(catalog));
 
-        if (options.autoRunTests()) startAutomaticTests(catalog);
+        if (live) LiveSession.open(catalog);
+        else if (options.autoRunTests()) startAutomaticTests(catalog);
     }
 
     void startAutomaticTests(GameTestCatalog catalog) {
@@ -256,6 +267,8 @@ public class CommonProxy {
     }
 
     public void serverStopping(FMLServerStoppingEvent event) {
+        LiveGate.shutdown("server-stopped", null);
+        MultiplayerRun.shutdown();
         boolean reportedRunReleasedChunks = ReportedRun.shutdown();
         if (reportedRunReleasedChunks && HorizonQAProperties.clientTestsEnabled()) {
             finishRun(ReportedRun.lastResult());
@@ -270,6 +283,27 @@ public class CommonProxy {
         List<PropertyIssue> issues = options.automaticIssues();
         if (preview == null) logInfrastructureIssues(issues);
         return toPropertyIssueResults(issues);
+    }
+
+    /** Whether the integrated client owns live startup and shutdown. */
+    public boolean isClientLiveMode() {
+        return false;
+    }
+
+    /** Returns the live client bridge only on the integrated runtime. */
+    public LiveClient liveClient() {
+        throw new UnsupportedOperationException("Requires an integrated live client");
+    }
+
+    /** Signals when the physical side has finished its per-run cleanup. */
+    public void completeLiveRun(Runnable onIdle) {
+        onIdle.run();
+    }
+
+    /** Stops the runtime after the live mailbox has closed. */
+    public void stopLiveRuntime(int exitCode) {
+        MinecraftServer.getServer()
+            .initiateShutdown();
     }
 
     /** Completes a reported run using the shutdown policy for this physical side */

@@ -1,0 +1,50 @@
+import org.gradle.jvm.tasks.Jar
+
+def props = gradle.startParameter.projectProperties
+if (!props.hqaScratchDir) return // Ignore included builds
+
+def sources = new File(props.hqaScratchDir)
+def output = new File(props.hqaScratchOutputJar)
+def sdk = props.horizonQaJar ? new File(props.horizonQaJar) : null
+def reobf = gradle.startParameter.taskNames.any { it.tokenize(':').last() == 'reobfHqaScratchJar' }
+
+gradle.beforeProject { project ->
+    if (sdk) {
+        def replacement = project.dependencies.create(project.files(sdk))
+        project.configurations.configureEach { configuration ->
+            configuration.withDependencies { dependencies ->
+                boolean replaced = dependencies.removeAll { dep ->
+                    dep instanceof ExternalModuleDependency && dep.group == 'com.github.GTNewHorizons' && dep.name == 'Horizon-QA'
+                }
+                if (replaced) dependencies.add(replacement)
+            }
+        }
+    }
+    if (project.path != (props.hqaScratchProject ?: ':')) return
+
+    // RFG adds Minecraft to main after the Java plugin is applied
+    project.afterEvaluate {
+        def main = project.sourceSets.main
+        def scratch = project.sourceSets.create('hqaScratch') {
+            java.setSrcDirs([sources])
+            resources.setSrcDirs([sources])
+            resources.exclude('**/*.java')
+            annotationProcessorPath = main.annotationProcessorPath
+            compileClasspath = main.output + main.compileClasspath
+            if (sdk) compileClasspath += project.files(sdk)
+        }
+        project.tasks.register('hqaScratchJar', Jar) {
+            from scratch.output
+            destinationDirectory.set(output.parentFile)
+            archiveFileName.set(reobf ? output.name + '.dev.jar' : output.name)
+        }
+        if (reobf) {
+            project.tasks.named('reobfHqaScratchJar', Jar) {
+                destinationDirectory.set(output.parentFile)
+                archiveFileName.set(output.name)
+                // Avoid stale Minecraft JAR handles in a reused Windows daemon
+                doFirst { URLConnection.setDefaultUseCaches('jar', false) }
+            }
+        }
+    }
+}

@@ -8,13 +8,16 @@ import java.nio.file.Files;
 import java.time.Instant;
 import java.util.Locale;
 
-import com.gtnewhorizons.horizonqa.HorizonQAProperties;
-
+/** Writes JUnit results with the launch identity and exit code used to verify paired reports. */
 public final class JUnitXmlReporter {
 
     private JUnitXmlReporter() {}
 
     public static void write(RunResult result, File outputFile) throws IOException {
+        write(result, outputFile, ReportConfig.fromProperties());
+    }
+
+    public static void write(RunResult result, File outputFile, ReportConfig config) throws IOException {
         AtomicReportWriter.write(outputFile, tempFile -> {
             try (PrintWriter pw = new PrintWriter(Files.newBufferedWriter(tempFile, StandardCharsets.UTF_8))) {
                 pw.println("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
@@ -35,10 +38,10 @@ public final class JUnitXmlReporter {
                             .toString()));
 
                 pw.println("  <properties>");
-                if (HorizonQAProperties.LAUNCH_ID != null) {
+                if (config.launchId() != null) {
                     pw.printf(
                         "    <property name=\"horizonqa.launchId\" value=\"%s\"/>%n",
-                        sanitizeAttr(HorizonQAProperties.LAUNCH_ID));
+                        sanitizeAttr(config.launchId()));
                     pw.printf(
                         Locale.ROOT,
                         "    <property name=\"horizonqa.exitCode\" value=\"%d\"/>%n",
