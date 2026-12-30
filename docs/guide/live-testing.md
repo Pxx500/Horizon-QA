@@ -88,7 +88,7 @@ python tools/hqa-live.py shared-run --shared-dir build/shared \
 
 Development sessions take MCP classes or a development JAR. FullPack always requires a reobfuscated SRG JAR. With `--test-sources`, the launcher selects `hqaScratchJar` or `reobfHqaScratchJar` automatically and writes to a deterministic `build/horizonqa-scratch/<hash>/scratch.jar` per source directory so Gradle reuses its configuration cache across consecutive edits in the same directory. Development builds honor `--horizon-qa-jar`. For FullPack, place the matching `horizonqa-dev.jar` beside the `horizonqa.jar` supplied with `--runtime-mod` to compile against that SDK. Versioned pairs work too. Scratch tests compile against current mod sources while the shared JVM runs its launch baseline JAR, so rebuild and restart (or use a private session) after editing mod code. The warm Gradle daemon speeds up repeated edits. On Windows an idle daemon can keep worktree files open. Run `./gradlew --stop` before removing the worktree only when no other Gradle build or game is running, because it also ends `--no-daemon` launches from other projects.
 
-The optional per-call `--compile-cmd` runs before scratch compilation. Both finish before the caller queues on `shared.lock`. The lock covers launch or health checks, baseline verification, execution, report verification and copying the run directory to a fresh or empty `--output-dir`. The exported reports retain the original session paths. `--timeout-seconds` limits the lock wait. The OS releases the lock if the caller exits. The usual `--tests` option applies.
+The optional per-call `--compile-cmd` runs before scratch compilation. Both finish before the caller queues on `shared.lock`. The lock covers launch or health checks, baseline verification, execution, report verification and copying the run directory to a fresh or empty `--output-dir`. The exported reports retain the original session paths. `--timeout-seconds` limits the lock wait. The OS releases the lock if the caller exits. The usual `--tests`, `--profile-warmup` and `--profile-samples` options apply.
 
 Only new classes, edits to previously dynamic classes and test structure assets are allowed. A bundle that shadows a startup class or a change to any baseline class or resource returns exit 2 before running tests. Use a private session for mod edits. Each bundle replaces the previous dynamic holders in discovery. Loaded classes and mutable static fields survive, so use distinct class names and clean up global state.
 
@@ -127,7 +127,7 @@ A running JVM gets up to 10 seconds to stop cleanly, capped by `--timeout-second
 
 By default, stdout contains one readiness JSON object. With `--rerun`, stdout contains the run reply instead and the exit code is the run's verified 0, 1 or 2. Both objects include absolute `sessionDir` and `previousSessionDir` paths. Use `sessionDir` for subsequent commands.
 
-`--rerun` finds the highest numbered `run` in `requests/`, including a pending request if the JVM died before claiming it. If there is no run, the current session stays open. The new session reuses the test selection, failure retention and pause settings. It stages changes against its fresh baseline and skips the second compile. For a run that started paused, use another terminal to `resume` in the new directory printed on stderr.
+`--rerun` finds the highest numbered `run` in `requests/`, including a pending request if the JVM died before claiming it. If there is no run, the current session stays open. The new session reuses the test selection, failure retention, pause and profile settings. It stages changes against its fresh baseline and skips the second compile. For a run that started paused, use another terminal to `resume` in the new directory printed on stderr.
 
 ## Run a server command
 
@@ -198,11 +198,23 @@ Use `handoff` from `IDLE`, `PAUSED` or `HELD` once the run has finished. A pause
 
 ## Breakpoints
 
-Call `helper.liveBreakpoint("check chest")` from a server test callback. It records `breakpoint=check chest` in test diagnostics. Ordinary CI continues normally. In a live session the current tick finishes in START, world tick, END order, then the gate pauses at the next boundary, logs `[BREAKPOINT] check chest` and publishes `data.breakpoint` in `status`. `shared-run` records the diagnostic without pausing. A breakpoint can end a `step` early. `resume`, `step` and a new run clear the reason.
+Call `helper.liveBreakpoint("check chest")` from a server test callback. It records `breakpoint=check chest` in test diagnostics. Ordinary CI continues normally. In a live session the current tick finishes in START, world tick, END order, then the gate pauses at the next boundary, logs `[BREAKPOINT] check chest` and publishes `data.breakpoint` in `status`. `shared-run` records the diagnostic without pausing. A breakpoint can end a `step` early and marks active profiling windows interrupted. `resume`, `step` and a new run clear the reason.
 
 ## Diagnose a stalled tick
 
 `status` answers on a dedicated mailbox thread independently of server ticks and reports active sequence, tick, tick age, completed runs, redefined class count, dynamic class count, heap and metaspace usage (`--gc` requests GC first). After 10 seconds without a tick boundary, or immediately with `--threads`, `status` checks `deadlockedThreads` and includes thread stack summaries (up to 32 frames per thread). Log snapshots include up to 20 lines per throwable.
+
+## Profile server ticks
+
+```sh
+python tools/hqa-live.py run --session-dir build/live --tests horizonqaexamples:ProfileBenchmarkTests.tickWorkloadBenchmark --profile-warmup 10 --profile-samples 40
+python tools/hqa-live.py compare build/live/runs/000001/profile.json build/live/runs/000002/profile.json \
+    --max-mean-regression-pct 5 --max-p95-regression-pct 10 --max-alloc-regression-pct 2.5
+```
+
+`--profile-samples M` (1 to 12,000, with optional `--profile-warmup N` from 0 to 120,000, default 0) records a run-wide `runs/<sequence>/profile.json` measuring whole server ticks (`minMs`, `meanMs`, nearest-rank `p50Ms`/`p95Ms`/`p99Ms`, `effectiveTps`, server-thread `allocatedBytesPerTick`, JVM GC count/time and heap delta). For a test-scoped window usable in both CI and live mode, call [`helper.profileTicks`](../reference/helper-api.md#profiling-server-ticks) and assert inclusive millisecond limits with `assertMeanUnder` or `assertP95Under`.
+
+`compare` works offline on either profile type, reports deltas and percentage changes, warns on environment mismatches (`javaVersion`, `turboMultiplier`, warmup/sample counts, `classesRedefined`, `interrupted`, `truncated`), and exits `1` when any requested regression budget is exceeded (`0` when within budget, `2` on invalid input). For a zero or negative baseline, `pctChange` is `null` and the signed delta remains available. If either window is truncated, `--max-alloc-regression-pct` exits `2`.
 
 ## Experiment history
 
@@ -210,4 +222,4 @@ Call `helper.liveBreakpoint("check chest")` from a server test callback. It reco
 python tools/hqa-live.py history --session-dir build/live
 ```
 
-`history` reads completed runs in sequence order offline and reports test IDs, exit code, status, counts, wall time, applied changes, held cells and failures. Replies with a non-OK code or empty result data appear with exit code `2`, the reply code, message and `restartRequired` flag.
+`history` reads completed runs in sequence order offline and reports test IDs, exit code, status, counts, wall time, applied changes, held cells, profile mean/p95 and failures. Replies with a non-OK code or empty result data appear with exit code `2`, the reply code, message and `restartRequired` flag.
