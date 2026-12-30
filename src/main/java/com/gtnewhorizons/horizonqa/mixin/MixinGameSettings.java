@@ -7,6 +7,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import com.gtnewhorizons.horizonqa.client.ClientTestRuntime;
@@ -18,6 +19,11 @@ public abstract class MixinGameSettings {
 
     @Unique
     private boolean horizonqa$savingOptions;
+
+    @Inject(method = "loadOptions", at = @At("RETURN"))
+    private void horizonqa$reapplyTestGuiScale(CallbackInfo ci) {
+        ClientTestRuntime.applyTestGuiScale((GameSettings) (Object) this);
+    }
 
     @Inject(method = "getSoundLevel", at = @At("RETURN"), cancellable = true)
     private void horizonqa$testSoundLevel(SoundCategory category, CallbackInfoReturnable<Float> cir) {

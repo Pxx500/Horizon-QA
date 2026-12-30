@@ -17,6 +17,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.audio.SoundCategory;
 import net.minecraft.client.gui.GuiMainMenu;
 import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.settings.GameSettings;
 import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.network.NetworkManager;
 import net.minecraft.server.integrated.IntegratedServer;
@@ -53,6 +54,7 @@ public final class ClientTestRuntime {
     // The Minecraft mixin and the runtime tick handler share ownership of the main window
     private static volatile boolean humanHandoff;
     private static volatile boolean soundEnabled = HorizonQAProperties.clientSoundEnabled();
+    private static boolean testGuiScaleEnabled;
     // Client-thread diagnostic state, released after client cleanup has drained
     private static NetworkManager startupConnection;
     private final Runnable startTests;
@@ -75,7 +77,6 @@ public final class ClientTestRuntime {
     private CompletableFuture<Void> shutdown;
     private long shutdownStarted;
     private int originalGuiScale;
-    private boolean settingsChanged;
     private String originalTitle;
     private String displayedProgress;
 
@@ -113,6 +114,16 @@ public final class ClientTestRuntime {
     /** Stops pause and focus overrides as soon as the lab leaves its scratch world. */
     public static boolean isRunning() {
         return running;
+    }
+
+    static void enableTestGuiScale(GameSettings settings) {
+        testGuiScaleEnabled = true;
+        applyTestGuiScale(settings);
+    }
+
+    /** Uses the settings being loaded because Minecraft also loads options during GameSettings construction. */
+    public static void applyTestGuiScale(GameSettings settings) {
+        if (testGuiScaleEnabled) settings.guiScale = 1;
     }
 
     /** Effective automated-test or manual-lab audio level. Saving options retains the configured value. */
@@ -337,8 +348,7 @@ public final class ClientTestRuntime {
         }
         if (!manual) {
             originalGuiScale = mc.gameSettings.guiScale;
-            settingsChanged = true;
-            mc.gameSettings.guiScale = 1;
+            enableTestGuiScale(mc.gameSettings);
         }
         ScratchWorldMobs.INSTANCE.register(directory);
         if (imported) {
@@ -439,7 +449,8 @@ public final class ClientTestRuntime {
             () -> mc.loadWorld(null),
             ScratchWorldMobs.INSTANCE::unregister,
             () -> {
-                if (settingsChanged) {
+                if (testGuiScaleEnabled) {
+                    testGuiScaleEnabled = false;
                     mc.gameSettings.guiScale = originalGuiScale;
                     mc.gameSettings.saveOptions();
                 }
