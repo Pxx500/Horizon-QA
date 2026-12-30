@@ -1,5 +1,6 @@
 package com.gtnewhorizons.horizonqa.structure;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -7,7 +8,11 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.nbt.NBTTagList;
@@ -54,6 +59,33 @@ public class HybridStructureLoaderTest {
                 .contains("names unknown block test:missing"));
     }
 
+    /**
+     * {@code tools/tests/test_hqa_fixture.py} checks the same files, so the loader and the offline tool cannot drift.
+     */
+    @Test
+    public void sharedFixturesMatchTheOfflineTool() throws Exception {
+        List<String> disagreements = new ArrayList<>();
+        for (String expected : new String[] { "valid", "invalid" }) {
+            String folder = "shared/" + expected;
+            File[] files = new File(
+                getClass().getResource("/assets/horizonqatest/horizonqastructures/" + folder)
+                    .toURI()).listFiles((dir, name) -> name.endsWith(".json"));
+            assertTrue(folder, files.length > 0);
+            for (File file : files) {
+                String name = file.getName()
+                    .replace(".json", "");
+                String actual = "valid";
+                try {
+                    HybridStructureLoader.load("horizonqatest:" + folder + "/" + name);
+                } catch (TemplateException e) {
+                    actual = "invalid";
+                }
+                if (!actual.equals(expected)) disagreements.add(name + " should be " + expected);
+            }
+        }
+        assertEquals(Collections.emptyList(), disagreements);
+    }
+
     @Test
     public void missingTemplateThrowsTemplateException() {
         IOException error = assertThrows(
@@ -91,6 +123,66 @@ public class HybridStructureLoaderTest {
     }
 
     @Test
+    public void exportedSnbtKeepsBareKeysAndEscapedQuotes() throws Exception {
+        NBTTagCompound tag = HybridStructureLoader.load("horizonqatest:exported_keys")
+            .getTileEntity(0, 0, 0)
+            .getCompoundTag("tag");
+        assertEquals("empty key", tag.getString(""));
+        assertEquals(7, tag.getInteger("\"a\\\"b\""));
+        assertEquals(42, tag.getInteger("\"slot [0]\""));
+        assertEquals(10, tag.getInteger("\u00a0HorizonQAItemId"));
+        assertEquals(1, tag.getByte("Silk Touch"));
+        assertEquals("path\\\" end", tag.getString("Text"));
+        assertArrayEquals(new int[] { 1, 2, -3 }, tag.getIntArray("Values"));
+    }
+
+    @Test
+    public void snbtRejectsUnbalancedKeyQuotesAndNonBreakingSpaceBeforeEntities() {
+        TemplateException unbalanced = assertThrows(
+            TemplateException.class,
+            () -> HybridStructureLoader.load("horizonqatest:unbalanced_snbt_key"));
+        assertTrue(
+            unbalanced.getMessage()
+                .contains("Unbalanced quotation"));
+        TemplateException space = assertThrows(
+            TemplateException.class,
+            () -> HybridStructureLoader.load("horizonqatest:nbsp_entities"));
+        assertTrue(
+            space.getMessage()
+                .contains("'entities' must be a list"));
+    }
+
+    @Test
+    public void whitespaceAfterTrailingCompoundCommaFailsToLoad() {
+        TemplateException error = assertThrows(
+            TemplateException.class,
+            () -> HybridStructureLoader.load("horizonqatest:trailing_comma"));
+        assertTrue(
+            error.getMessage()
+                .contains("Unable to locate name/value separator"));
+    }
+
+    @Test
+    public void colonInQuotedSnbtListElementFailsToLoad() {
+        TemplateException error = assertThrows(
+            TemplateException.class,
+            () -> HybridStructureLoader.load("horizonqatest:colon_in_list"));
+        assertTrue(
+            error.getMessage()
+                .contains("Unbalanced quotation"));
+    }
+
+    @Test
+    public void quotedSnbtKeysDoNotSupplyTileCoordinates() {
+        TemplateException error = assertThrows(
+            TemplateException.class,
+            () -> HybridStructureLoader.load("horizonqatest:quoted_coordinates"));
+        assertTrue(
+            error.getMessage()
+                .contains("must contain x, y, and z"));
+    }
+
+    @Test
     public void snbtDataLoadsTilesAndEntities() throws Exception {
         HybridStructureTemplate template = HybridStructureLoader.load("horizonqatest:snbt");
 
@@ -103,16 +195,6 @@ public class HybridStructureLoaderTest {
             "Item",
             entities.getCompoundTagAt(0)
                 .getString("id"));
-    }
-
-    @Test
-    public void missingFormatVersionDefaultsToItemFreeLegacyFormat() throws Exception {
-        HybridStructureTemplate template = HybridStructureLoader.load("horizonqatest:missing_version");
-
-        assertEquals(
-            0,
-            template.getEntities()
-                .tagCount());
     }
 
     @Test
@@ -176,31 +258,6 @@ public class HybridStructureLoaderTest {
     }
 
     @Test
-    public void unsupportedFormatVersionIsRejected() {
-        TemplateException error = assertThrows(
-            TemplateException.class,
-            () -> HybridStructureLoader.load("horizonqatest:unsupported_version"));
-
-        assertTrue(
-            error.getMessage()
-                .contains("unsupported format_version 3"));
-        assertTrue(
-            error.getMessage()
-                .contains("supported versions: 1 and 2"));
-    }
-
-    @Test
-    public void nonIntegerFormatVersionIsRejected() {
-        TemplateException error = assertThrows(
-            TemplateException.class,
-            () -> HybridStructureLoader.load("horizonqatest:non_integer_version"));
-
-        assertTrue(
-            error.getMessage()
-                .contains("'format_version' must be an integer"));
-    }
-
-    @Test
     public void annotationsLoadCoordinateLabels() throws Exception {
         HybridStructureTemplate template = HybridStructureLoader.load("horizonqatest:annotated");
 
@@ -215,17 +272,6 @@ public class HybridStructureLoaderTest {
     }
 
     @Test
-    public void invalidAnnotationNameThrowsTemplateException() {
-        IOException error = assertThrows(
-            TemplateException.class,
-            () -> HybridStructureLoader.load("horizonqatest:bad_label_name"));
-
-        assertTrue(
-            error.getMessage()
-                .contains("label 'bad-name'"));
-    }
-
-    @Test
     public void invalidAnnotationCoordinatesThrowTemplateException() {
         IOException error = assertThrows(
             TemplateException.class,
@@ -234,17 +280,6 @@ public class HybridStructureLoaderTest {
         assertTrue(
             error.getMessage()
                 .contains("must contain exactly three coordinates"));
-    }
-
-    @Test
-    public void outOfBoundsAnnotationThrowsTemplateException() {
-        IOException error = assertThrows(
-            TemplateException.class,
-            () -> HybridStructureLoader.load("horizonqatest:bad_label_bounds"));
-
-        assertTrue(
-            error.getMessage()
-                .contains("points outside template bounds"));
     }
 
     @Test

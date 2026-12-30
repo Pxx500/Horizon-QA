@@ -6,13 +6,19 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.settings.GameSettings;
+import net.minecraft.client.settings.KeyBinding;
+import net.minecraft.util.Vec3;
 
 import com.gtnewhorizons.horizonqa.api.GameTestHelper;
 import com.gtnewhorizons.horizonqa.client.ClientSession;
 import com.gtnewhorizons.horizonqa.client.ClientTaskQueue.Phase;
 import com.gtnewhorizons.horizonqa.client.MainWindowDriver;
+import com.gtnewhorizons.horizonqa.internal.SequenceRunner;
 
 /** The client operations available inside a scenario callback */
 public final class ClientTest {
@@ -33,7 +39,7 @@ public final class ClientTest {
 
     private ClientTest(File artifacts) {
         session = new ClientSession(artifacts, this::collectWindowDiagnostics);
-        mainWindow = new ClientWindow(this, session.operations(), new MainWindowDriver(session::renderedFrames));
+        mainWindow = new ClientWindow(this, session.operations(), new MainWindowDriver(session::screenDraws));
     }
 
     private void collectWindowDiagnostics(List<String> output) {
@@ -44,11 +50,11 @@ public final class ClientTest {
 
     /** Starts fluent authoring on this test's existing sequence and attaches its sole client session */
     public static ClientScenario scenario(GameTestHelper helper) {
-        var sequence = helper.startSequence();
+        var sequence = (SequenceRunner) helper.startSequence();
         ClientTest client = new ClientTest(helper);
         ClientSession.attach(helper, client.session);
         sequence.onExecutionEnd(client.session.operations()::close);
-        return new ClientScenario(sequence, client);
+        return new ClientScenario(helper, sequence, client);
     }
 
     /** Queues an action on the next client END tick. The result completes after the action returns */
@@ -73,11 +79,53 @@ public final class ClientTest {
     /**
      * Requests native resize immediately from an active client-thread callback, without queueing or awaiting it.
      * Use this for external window events during an in-flight operation. Observe actual dimensions separately.
+     * A pending click keeps its held button and modifiers until release on the surviving screen.
+     * An active drag aborts immediately, before Minecraft observes the new dimensions.
      * Target resolvers must remain observation-only. The session retains its original dimensions for teardown.
      * Ordinary scenarios should use {@link #resizeWindow(int, int)} for queued, awaited resizing
      */
     public void requestWindowResize(int width, int height) {
         session.requestWindowResize(width, height);
+    }
+
+    /**
+     * Aims from the player's eyes at an absolute world point. Minecraft sends the rotation on its next movement update.
+     *
+     * @throws IllegalStateException    if called outside a client callback or without an active player
+     * @throws IllegalArgumentException if the point is non-finite or coincides with the player's eyes
+     */
+    public void lookAt(double x, double y, double z) {
+        requireClientThread();
+        var player = Minecraft.getMinecraft().thePlayer;
+        if (player == null) throw new IllegalStateException("Aiming requires an active player");
+        Vec3 eye = player.getPosition(1.0F);
+        double dx = x - eye.xCoord;
+        double dy = y - eye.yCoord;
+        double dz = z - eye.zCoord;
+        if (!Double.isFinite(dx) || !Double.isFinite(dy) || !Double.isFinite(dz) || (dx == 0 && dy == 0 && dz == 0))
+            throw new IllegalArgumentException("Invalid look target");
+        float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        float pitch = (float) Math.toDegrees(Math.atan2(-dy, Math.hypot(dx, dz)));
+        player.rotationYaw = yaw;
+        player.prevRotationYaw = yaw;
+        player.rotationYawHead = yaw;
+        player.prevRotationYawHead = yaw;
+        player.rotationPitch = pitch;
+        player.prevRotationPitch = pitch;
+    }
+
+    /**
+     * Presses a keyboard or mouse binding from the client thread for the requested number of normal ticks.
+     * Requires an active world and no GUI. Await completion at client END after release before submitting more input.
+     *
+     * @throws IllegalArgumentException if ticks is not positive
+     */
+    public CompletableFuture<Void> hold(KeyBinding binding, int ticks) {
+        return session.hold(settings -> binding, ticks);
+    }
+
+    CompletableFuture<Void> hold(Function<GameSettings, KeyBinding> binding, int ticks) {
+        return session.hold(binding, ticks);
     }
 
     /**

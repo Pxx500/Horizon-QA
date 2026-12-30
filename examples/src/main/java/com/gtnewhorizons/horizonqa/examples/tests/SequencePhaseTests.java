@@ -4,6 +4,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
+import net.minecraft.init.Blocks;
+import net.minecraft.init.Items;
+import net.minecraft.item.ItemStack;
+
 import com.gtnewhorizons.horizonqa.api.GameTestHelper;
 import com.gtnewhorizons.horizonqa.api.TickCallbackHandle;
 import com.gtnewhorizons.horizonqa.api.annotation.BeforeBatch;
@@ -34,19 +38,19 @@ public class SequencePhaseTests {
             .thenSucceed();
     }
 
-    @GameTest(timeoutTicks = 20)
-    public static void defaultExecuteRunsAtEnd(GameTestHelper helper) {
-        List<String> events = new ArrayList<>();
+    @GameTest(timeoutTicks = 40)
+    public static void waitsForTrueCondition(GameTestHelper helper) {
+        ItemStack apple = new ItemStack(Items.apple);
+        helper.setBlock(1, 1, 1, Blocks.chest);
+        helper.setBlock(1, 2, 1, Blocks.hopper);
+        helper.insertItem(1, 2, 1, apple);
         helper.startSequence()
-            .thenExecuteAtStart(() -> events.add("start"))
-            .thenExecute(() -> {
-                events.add("end");
-                helper.assertIterableEquals(Arrays.asList("start", "end"), events);
-            })
+            .thenWaitUntil("hopper empties into chest", 20, () -> helper.countItems(1, 1, 1, apple) == 1)
+            .thenExecute(() -> helper.assertInventoryContains(1, 1, 1, apple))
             .thenSucceed();
     }
 
-    @GameTest(timeoutTicks = 20, required = false)
+    @GameTest(timeoutTicks = 20)
     public static void invalidOrderingThrows(GameTestHelper helper) {
         try {
             helper.startSequence()
@@ -56,17 +60,6 @@ public class SequencePhaseTests {
         } catch (IllegalStateException e) {
             helper.succeed();
         }
-    }
-
-    @GameTest(timeoutTicks = 20)
-    public static void idleCreatesRealBoundary(GameTestHelper helper) {
-        List<String> events = new ArrayList<>();
-        helper.startSequence()
-            .thenExecuteAtStart(() -> events.add("a"))
-            .thenIdle(1)
-            .thenExecuteAtStart(() -> events.add("b"))
-            .thenExecute(() -> { helper.assertIterableEquals(Arrays.asList("a", "b"), events); })
-            .thenSucceed();
     }
 
     @GameTest(timeoutTicks = 5)

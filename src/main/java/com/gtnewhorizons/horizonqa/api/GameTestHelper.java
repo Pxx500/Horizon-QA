@@ -3,6 +3,7 @@ package com.gtnewhorizons.horizonqa.api;
 import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -29,7 +30,6 @@ import net.minecraft.util.AxisAlignedBB;
 import net.minecraft.world.WorldServer;
 import net.minecraft.world.storage.WorldInfo;
 import net.minecraftforge.common.util.FakePlayer;
-import net.minecraftforge.common.util.FakePlayerFactory;
 import net.minecraftforge.common.util.ForgeDirection;
 import net.minecraftforge.fluids.FluidStack;
 import net.minecraftforge.fluids.IFluidHandler;
@@ -39,7 +39,10 @@ import com.gtnewhorizons.horizonqa.api.event.EventLog;
 import com.gtnewhorizons.horizonqa.api.gt.GTNHGameTestHelper;
 import com.gtnewhorizons.horizonqa.internal.FixtureEntities;
 import com.gtnewhorizons.horizonqa.internal.GameTestInstance;
-import com.gtnewhorizons.horizonqa.internal.GameTestSequence;
+import com.gtnewhorizons.horizonqa.internal.RandomBlockTicks;
+import com.gtnewhorizons.horizonqa.internal.SequenceRunner;
+import com.gtnewhorizons.horizonqa.live.LiveGate;
+import com.gtnewhorizons.horizonqa.live.profile.TickProfiler;
 import com.mojang.authlib.GameProfile;
 
 import cpw.mods.fml.common.Loader;
@@ -111,8 +114,8 @@ public class GameTestHelper {
      *
      * @throws IllegalStateException if the test already has a sequence, including one created by a scenario
      */
-    public GameTestSequence startSequence() {
-        GameTestSequence seq = new GameTestSequence(instance);
+    public final GameTestSequence startSequence() {
+        SequenceRunner seq = new SequenceRunner(instance);
         instance.setSequence(seq);
         return seq;
     }
@@ -166,7 +169,7 @@ public class GameTestHelper {
      */
     @Deprecated
     public TickCallbackHandle onEachTick(Runnable callback) {
-        return onEachTick("Using deprecated method, fix ASAP", callback);
+        return onEachTick("unnamed", callback);
     }
 
     /**
@@ -179,6 +182,29 @@ public class GameTestHelper {
      */
     public TickCallbackHandle onEachTickDisabled(String name, Runnable callback) {
         return instance.addEachTickCallback(name, callback, false);
+    }
+
+    /**
+     * Measures whole server ticks starting with the next tick, in CI or a live session.
+     * Test cleanup finishes a short window and marks it truncated. The artifact is named
+     * {@code profile-<name>.json} with unsafe filename characters replaced by underscores.
+     *
+     * @param name        non-blank profile name, unique within this test after sanitizing
+     * @param warmupTicks number of complete ticks to skip before sampling (0 to 120,000)
+     * @param sampleTicks number of complete ticks to measure (1 to 12,000)
+     * @return a handle to poll on the server thread
+     * @throws IllegalArgumentException for a blank name or a tick count outside its range
+     */
+    public TickProfile profileTicks(String name, int warmupTicks, int sampleTicks) {
+        if (name == null || name.trim()
+            .isEmpty()) throw new IllegalArgumentException("Expected a profile name");
+        TickProfile profile = TickProfiler.start(
+            name,
+            warmupTicks,
+            sampleTicks,
+            () -> artifact("profile-" + HorizonQAProperties.artifactName(name) + ".json"));
+        afterTest(() -> TickProfiler.finish(profile));
+        return profile;
     }
 
     /** Register {@code callback} to run once when this test ends, regardless of outcome. */
@@ -212,6 +238,17 @@ public class GameTestHelper {
     /** Adds a diagnostic line to this test's report. Call only from the server test thread */
     public void recordDiagnostic(String message) {
         instance.addDiagnostic(message);
+    }
+
+    /**
+     * Records a diagnostic and asks a private live session to pause after this entire server tick.
+     * The current callback continues. In shared runs and outside live mode only the diagnostic is recorded.
+     *
+     * @param reason description to show in the report and live status
+     */
+    public void liveBreakpoint(String reason) {
+        recordDiagnostic("breakpoint=" + reason);
+        LiveGate.requestBreakpoint(reason);
     }
 
     /**
@@ -387,22 +424,26 @@ public class GameTestHelper {
             originZ);
     }
 
-    /** Fail if {@code |expected - actual| > delta}. */
+    /** Fail unless {@code |expected - actual| <= delta}. {@code NaN} equals only {@code NaN}. */
     public void assertEquals(double expected, double actual, double delta, String message) {
-        if (Math.abs(expected - actual) > delta) throw new GameTestAssertException(
+        if (!withinDelta(expected, actual, delta)) throw new GameTestAssertException(
             message + ": expected <" + expected + "> but found <" + actual + "> (delta " + delta + ")",
             originX,
             originY,
             originZ);
     }
 
-    /** Fail if {@code |expected - actual| > delta}. */
+    /** Fail unless {@code |expected - actual| <= delta}. {@code NaN} equals only {@code NaN}. */
     public void assertEquals(double expected, double actual, double delta) {
-        if (Math.abs(expected - actual) > delta) throw new GameTestAssertException(
+        if (!withinDelta(expected, actual, delta)) throw new GameTestAssertException(
             "Expected <" + expected + "> but found <" + actual + "> (delta " + delta + ")",
             originX,
             originY,
             originZ);
+    }
+
+    private static boolean withinDelta(double expected, double actual, double delta) {
+        return Double.compare(expected, actual) == 0 || Math.abs(expected - actual) <= delta;
     }
 
     /** Fail if {@code unexpected} and {@code actual} are equal per {@link Objects#equals}. */
@@ -441,18 +482,18 @@ public class GameTestHelper {
             originZ);
     }
 
-    /** Fail if {@code |unexpected - actual| <= delta}. */
+    /** Fail if {@code |unexpected - actual| <= delta}. {@code NaN} equals only {@code NaN}. */
     public void assertNotEquals(double unexpected, double actual, double delta, String message) {
-        if (Math.abs(unexpected - actual) <= delta) throw new GameTestAssertException(
+        if (withinDelta(unexpected, actual, delta)) throw new GameTestAssertException(
             message + ": expected anything except <" + unexpected + "> (delta " + delta + ")",
             originX,
             originY,
             originZ);
     }
 
-    /** Fail if {@code |unexpected - actual| <= delta}. */
+    /** Fail if {@code |unexpected - actual| <= delta}. {@code NaN} equals only {@code NaN}. */
     public void assertNotEquals(double unexpected, double actual, double delta) {
-        if (Math.abs(unexpected - actual) <= delta) throw new GameTestAssertException(
+        if (withinDelta(unexpected, actual, delta)) throw new GameTestAssertException(
             "Expected anything except <" + unexpected + "> (delta " + delta + ")",
             originX,
             originY,
@@ -521,7 +562,7 @@ public class GameTestHelper {
     }
 
     /**
-     * Assert that {@code action} throws an exception of exactly type {@code expectedType}.
+     * Assert that {@code action} throws {@code expectedType} or one of its subclasses.
      * Returns the thrown exception for further inspection. Fails if nothing is thrown or the
      * wrong type is thrown.
      */
@@ -532,15 +573,13 @@ public class GameTestHelper {
             if (expectedType.isInstance(actual)) {
                 return expectedType.cast(actual);
             }
-            throw new GameTestAssertException(
-                message + ": expected "
-                    + expectedType.getSimpleName()
-                    + " but got "
-                    + actual.getClass()
-                        .getSimpleName(),
+            GameTestAssertException mismatch = new GameTestAssertException(
+                message + ": expected " + expectedType.getSimpleName() + " but got " + actual,
                 originX,
                 originY,
                 originZ);
+            mismatch.initCause(actual);
+            throw mismatch;
         }
         throw new GameTestAssertException(
             message + ": expected " + expectedType.getSimpleName() + " to be thrown but nothing was thrown",
@@ -550,7 +589,7 @@ public class GameTestHelper {
     }
 
     /**
-     * Assert that {@code action} throws an exception of exactly type {@code expectedType}.
+     * Assert that {@code action} throws {@code expectedType} or one of its subclasses.
      * Returns the thrown exception for further inspection.
      */
     public <T extends Throwable> T assertThrows(Class<T> expectedType, Runnable action) {
@@ -1318,7 +1357,9 @@ public class GameTestHelper {
                     + ") does not contain "
                     + expected.stackSize
                     + "x "
-                    + expected.getDisplayName(),
+                    + expected.getDisplayName()
+                    + "; contains "
+                    + InventoryHelper.describe(inv),
                 absolute(x, y, z));
         }
     }
@@ -1358,13 +1399,26 @@ public class GameTestHelper {
     /**
      * Assert that exactly {@code expectedCount} items matching {@code template} exist across the inventory at
      * test-local position. The template's stack size is ignored and {@code expectedCount} may be zero.
+     * A mismatch reports the item registry name, metadata, position and both counts.
      */
     public void assertInventoryCount(int x, int y, int z, ItemStack template, long expectedCount) {
+        assertInventoryCount(null, x, y, z, template, expectedCount);
+    }
+
+    private void assertInventoryCount(String label, int x, int y, int z, ItemStack template, long expectedCount) {
         if (expectedCount < 0) {
             throw new IllegalArgumentException("expectedCount must be >= 0, got " + expectedCount);
         }
         long actualCount = countItems(x, y, z, template);
         if (actualCount != expectedCount) {
+            String item = Item.itemRegistry.getNameForObject(template.getItem());
+            int metadata = template.getItemDamage();
+            FailureDiagnostic.ItemCountMismatch mismatch = new FailureDiagnostic.ItemCountMismatch(
+                label,
+                item,
+                metadata,
+                expectedCount,
+                actualCount);
             throw new GameTestAssertException(
                 "Inventory at (" + x
                     + ","
@@ -1376,8 +1430,11 @@ public class GameTestHelper {
                     + "x "
                     + template.getDisplayName()
                     + " but found "
-                    + actualCount,
-                absolute(x, y, z));
+                    + actualCount
+                    + (label == null ? "" : " at '" + label + "'")
+                    + (item == null ? "" : " (" + item + ", metadata=" + metadata + ")"),
+                absolute(x, y, z),
+                new FailureDiagnostic(TestPos.at(x, y, z), mismatch, getRecorder()));
         }
     }
 
@@ -1388,9 +1445,10 @@ public class GameTestHelper {
         assertInventoryCount(pos.x(), pos.y(), pos.z(), template, expectedCount);
     }
 
-    /** Assert an exact matching item count in the inventory at the named structure position. */
+    /** Assert an exact matching item count, preserving the label as the diagnostic target. */
     public void assertInventoryCount(String label, ItemStack template, long expectedCount) {
-        assertInventoryCount(pos(label), template, expectedCount);
+        TestPos pos = pos(label);
+        assertInventoryCount(label, pos.x(), pos.y(), pos.z(), template, expectedCount);
     }
 
     /**
@@ -1400,7 +1458,7 @@ public class GameTestHelper {
         IInventory inv = getInventoryAt(x, y, z);
         if (!InventoryHelper.isEmpty(inv)) {
             throw new GameTestAssertException(
-                "Inventory at (" + x + "," + y + "," + z + ") is not empty",
+                "Inventory at (" + x + "," + y + "," + z + ") is not empty; contains " + InventoryHelper.describe(inv),
                 absolute(x, y, z));
         }
     }
@@ -1843,17 +1901,11 @@ public class GameTestHelper {
     }
 
     /**
-     * Disable random block ticks in this world (e.g. crop growth, leaf decay) for deterministic tests.
-     * The original {@code randomTickSpeed} value is automatically restored after the test.
+     * Disable random block ticks (e.g. crop growth, leaf decay) on this server until the test ends.
+     * Scheduled block updates still run.
      */
     public void disableRandomTicks() {
-        String original = world.getGameRules()
-            .getGameRuleStringValue("randomTickSpeed");
-        world.getGameRules()
-            .setOrCreateGameRule("randomTickSpeed", "0");
-        afterTest(
-            () -> world.getGameRules()
-                .setOrCreateGameRule("randomTickSpeed", original));
+        afterTest(RandomBlockTicks.disable());
     }
 
     /**
@@ -1875,8 +1927,8 @@ public class GameTestHelper {
     }
 
     /**
-     * Apply a weather preset and lock it for the duration of the test.
-     * The original weather state is automatically restored after the test.
+     * Apply a weather preset and lock it for the duration of the test. {@code World.isRaining()} and
+     * {@code World.isThundering()} change immediately. The original weather is restored after the test.
      */
     public void setWeather(Weather weather) {
         WorldInfo info = world.getWorldInfo();
@@ -1885,20 +1937,18 @@ public class GameTestHelper {
         int rainTime = info.getRainTime();
         int thunderTime = info.getThunderTime();
         weather.applyTo(world);
-        afterTest(() -> {
-            info.setRaining(wasRaining);
-            info.setThundering(wasThundering);
-            info.setRainTime(rainTime);
-            info.setThunderTime(thunderTime);
-        });
+        afterTest(() -> Weather.set(world, wasRaining, wasThundering, rainTime, thunderTime));
     }
 
     /**
-     * Spawn a fake player with the given profile name, positioned at the test's origin.
+     * Create a fake player with the given profile name, positioned at the test's origin. Each call returns a new
+     * player with an empty inventory. Calls that share a name share its UUID.
      */
     public FakePlayer spawnFakePlayer(String profileName) {
-        GameProfile profile = new GameProfile(UUID.nameUUIDFromBytes(profileName.getBytes()), profileName);
-        FakePlayer player = FakePlayerFactory.get(world, profile);
+        GameProfile profile = new GameProfile(
+            UUID.nameUUIDFromBytes(profileName.getBytes(StandardCharsets.UTF_8)),
+            profileName);
+        FakePlayer player = new FakePlayer(world, profile);
         player.setPosition(originX + 0.5, originY + 1.0, originZ + 0.5);
         return player;
     }
@@ -1911,7 +1961,6 @@ public class GameTestHelper {
         TestPos pos = absolute(x, y, z);
         player.inventory.mainInventory[player.inventory.currentItem] = heldItem;
         Block block = world.getBlock(pos.x(), pos.y(), pos.z());
-        int meta = world.getBlockMetadata(pos.x(), pos.y(), pos.z());
         return block.onBlockActivated(world, pos.x(), pos.y(), pos.z(), player, 0, 0.5f, 0.5f, 0.5f);
     }
 
@@ -1949,7 +1998,7 @@ public class GameTestHelper {
      * time-warp, and fluid-hatch utilities. The helper is created lazily on first call and
      * reused on subsequent calls within the same test instance.
      *
-     * @throws IllegalStateException if GT5-Unofficial (mod ID {@code gregtech}) is not loaded
+     * @throws IllegalStateException if GT5-Unofficial (mod ID {@code gregtech_nh}) is not loaded
      */
     public GTNHGameTestHelper gtnh() {
         if (gtnh == null) {
@@ -1957,7 +2006,7 @@ public class GameTestHelper {
                 throw new IllegalStateException(
                     "GT5-Unofficial (mod ID 'gregtech_nh') is not loaded. Cannot use GTNHGameTestHelper.");
             }
-            gtnh = new GTNHGameTestHelper(this, world, originX, originY, originZ);
+            gtnh = new GTNHGameTestHelper(this, world, instance.getCell());
         }
         return gtnh;
     }

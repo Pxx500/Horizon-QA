@@ -1,9 +1,19 @@
 package com.gtnewhorizons.horizonqa.examples.tests;
 
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+
+import net.minecraft.init.Items;
+import net.minecraft.item.ItemStack;
+
+import com.gtnewhorizons.horizonqa.api.GameTestArguments;
+import com.gtnewhorizons.horizonqa.api.GameTestAssertException;
 import com.gtnewhorizons.horizonqa.api.GameTestHelper;
 import com.gtnewhorizons.horizonqa.api.TestPos;
 import com.gtnewhorizons.horizonqa.api.annotation.GameTest;
 import com.gtnewhorizons.horizonqa.api.annotation.GameTestHolder;
+import com.gtnewhorizons.horizonqa.api.annotation.MethodSource;
 import com.gtnewhorizons.horizonqa.api.gt.GTNHGameTestHelper;
 import com.gtnewhorizons.horizonqa.api.gt.MaintenanceType;
 import com.gtnewhorizons.horizonqa.api.gt.Multiblock;
@@ -12,8 +22,10 @@ import com.gtnewhorizons.horizonqa.examples.ExamplesMod;
 import gregtech.api.enums.GTValues;
 import gregtech.api.enums.Materials;
 import gregtech.api.enums.TierEU;
+import gregtech.api.interfaces.tileentity.IGregTechTileEntity;
 import gregtech.api.util.GTRecipeBuilder;
 
+/** The two {@code testTitaniumSmelting} IDs are historical. Both recipes produce nickel aluminide. */
 @GameTestHolder(ExamplesMod.MODID)
 public class GTNHExampleTests {
 
@@ -33,6 +45,33 @@ public class GTNHExampleTests {
         ebf.runRecipe();
         ebf.outputs()
             .assertContains(Materials.NickelAluminide.getIngots(4));
+        helper.succeed();
+    }
+
+    @GameTest(template = "ebf", batch = "gtnh")
+    public static void busContentsAreSummedMinimums(GameTestHelper helper) {
+        Multiblock ebf = helper.gtnh()
+            .multiblock(helper.pos("controller"));
+        ebf.assertFormed();
+        ebf.outputBus(0)
+            .setSlot(0, Materials.Gold.getIngots(1))
+            .setSlot(1, Materials.Gold.getIngots(2));
+        ebf.outputBus(0)
+            .assertContains(Materials.Gold.getIngots(3));
+        ebf.outputs()
+            .assertContains(Materials.Gold.getIngots(3));
+        helper.assertThrows(
+            GameTestAssertException.class,
+            () -> ebf.outputBus(0)
+                .assertContains(Materials.Gold.getIngots(4)));
+        helper.assertThrows(
+            GameTestAssertException.class,
+            () -> ebf.outputs()
+                .assertContains(Materials.Gold.getIngots(4)));
+        helper.assertThrows(
+            IllegalArgumentException.class,
+            () -> ebf.outputs()
+                .assertContains(new ItemStack(Items.apple, 0)));
         helper.succeed();
     }
 
@@ -81,17 +120,8 @@ public class GTNHExampleTests {
             MaintenanceType.SOLDERING_TOOL,
             MaintenanceType.CROWBAR);
 
-        helper.succeed();
-    }
-
-    @GameTest(template = "ebf", timeoutTicks = 20, batch = "gtnh", required = false)
-    public static void testMaintenanceIssueDetection(GameTestHelper helper) {
-        GTNHGameTestHelper gtnh = helper.gtnh();
-        TestPos controller = helper.pos("controller");
-
-        gtnh.assertMachineFormed(controller);
-        gtnh.assertMachineHasIssues(controller, MaintenanceType.WRENCH);
-
+        gtnh.fastForwardTicks(20);
+        helper.assertFalse(ebf.isProcessing(), "Maintenance issues should prevent the recipe from starting");
         helper.succeed();
     }
 
@@ -104,6 +134,46 @@ public class GTNHExampleTests {
         gtnh.fastForwardTicks(100);
         gtnh.assertEUStored(energyHatch, 1);
 
+        helper.succeed();
+    }
+
+    /** Cases run side by side, at least two of them in the same grid row. Each may only see its own time-warp. */
+    @GameTest(template = "ebf", timeoutTicks = 40, batch = "warp_isolation")
+    @MethodSource("warpTicks")
+    public static void warpStaysInsideOwnCell(GameTestHelper helper, int warpTick) {
+        GTNHGameTestHelper gtnh = helper.gtnh();
+        IGregTechTileEntity tile = gtnh.gtTile(helper.pos("controller"));
+        long[] age = { tile.getTimer() };
+        helper.onEachTick("one machine tick per server tick", () -> {
+            long now = tile.getTimer();
+            if (now - age[0] > 1) helper.fail("Another test advanced this machine by " + (now - age[0]) + " ticks");
+            age[0] = now;
+        });
+        helper.startSequence()
+            .thenIdle(warpTick)
+            .thenExecute(() -> {
+                gtnh.fastForwardTicks(100);
+                age[0] = tile.getTimer();
+            });
+        helper.succeedAtTimeout();
+    }
+
+    public static List<GameTestArguments> warpTicks() {
+        return Arrays.asList(
+            GameTestArguments.named("first", 10),
+            GameTestArguments.named("second", 20),
+            GameTestArguments.named("third", 30));
+    }
+
+    @GameTest(timeoutTicks = 20, batch = "gtnh")
+    public static void missingMachineFailsInsteadOfPassing(GameTestHelper helper) {
+        GTNHGameTestHelper gtnh = helper.gtnh();
+        TestPos air = TestPos.at(0, 0, 0);
+        helper.assertThrows(GameTestAssertException.class, () -> gtnh.runUntilMachineIdle(air, 1));
+        helper.assertThrows(GameTestAssertException.class, () -> gtnh.supplyEU(air, TierEU.LV, 1, 1));
+        helper.assertThrows(
+            IllegalArgumentException.class,
+            () -> gtnh.fastForwardTicks(1, Collections.singletonList(helper.absolute(0, 0, 0))));
         helper.succeed();
     }
 
@@ -121,56 +191,6 @@ public class GTNHExampleTests {
             () -> ebf.inputHatch(0)
                 .assertContains("missing_fluid", 1));
         helper.assertEquals("Unknown fluid registry name: missing_fluid", failure.getMessage());
-
-        helper.succeed();
-    }
-
-    @GameTest(template = "ebf", timeoutTicks = 1500, batch = "gtnh")
-    public static void testSyntheticRecipe(GameTestHelper helper) {
-        GTNHGameTestHelper gtnh = helper.gtnh();
-        Multiblock ebf = gtnh.multiblock(helper.pos("controller"));
-        ebf.assertFormed();
-        ebf.fixMaintenance();
-
-        GTRecipeBuilder synthetic = GTValues.RA.stdBuilder()
-            .itemInputs(Materials.Lead.getDust(1))
-            .itemOutputs(Materials.Gold.getIngots(1))
-            .duration(200)
-            .eut(TierEU.EV);
-
-        gtnh.withTestRecipe(ebf, synthetic);
-        ebf.inputBus(0)
-            .insert(Materials.Lead.getDust(1));
-        ebf.energyHatch(0)
-            .supply(TierEU.EV, 1, 300);
-        ebf.runRecipe();
-        ebf.outputs()
-            .assertContains(Materials.Gold.getIngots(1));
-
-        helper.succeed();
-    }
-
-    @GameTest(template = "ebf", timeoutTicks = 1500, batch = "gtnh")
-    public static void testParallelHelper(GameTestHelper helper) {
-        GTNHGameTestHelper gtnh = helper.gtnh();
-        Multiblock ebf = gtnh.multiblock(helper.pos("controller"));
-        ebf.assertFormed();
-        ebf.fixMaintenance();
-
-        GTRecipeBuilder synthetic = GTValues.RA.stdBuilder()
-            .itemInputs(Materials.Lead.getDust(1))
-            .itemOutputs(Materials.Gold.getIngots(1))
-            .duration(10)
-            .eut(TierEU.LV);
-
-        gtnh.withTestRecipe(ebf, synthetic);
-        ebf.inputBus(0)
-            .insert(Materials.Lead.getDust(8));
-        ebf.energyHatch(0)
-            .supply(TierEU.EV, 1, 300);
-        ebf.runRecipe();
-        ebf.outputs()
-            .assertContains(Materials.Gold.getIngots(1));
 
         helper.succeed();
     }

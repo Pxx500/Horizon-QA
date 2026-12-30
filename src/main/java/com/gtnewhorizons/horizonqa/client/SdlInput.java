@@ -3,6 +3,7 @@ package com.gtnewhorizons.horizonqa.client;
 import static org.lwjgl.input.Keyboard.*;
 import static org.lwjgl.sdl.SDLEvents.*;
 import static org.lwjgl.sdl.SDLKeycode.*;
+import static org.lwjgl.sdl.SDLProperties.SDL_SetBooleanProperty;
 import static org.lwjgl.sdl.SDLVideo.*;
 
 import java.lang.reflect.InvocationTargetException;
@@ -21,6 +22,7 @@ import org.lwjgl.sdl.SDL_EventFilter;
 import org.lwjgl.system.JNI;
 import org.lwjgl.system.MemoryStack;
 
+import me.eigenraven.lwjgl3ify.api.DisplayEvents;
 import me.eigenraven.lwjgl3ify.api.InputEvents;
 import me.eigenraven.lwjgl3ify.api.Lwjgl3Aware;
 
@@ -39,6 +41,31 @@ public final class SdlInput {
     private static final ThreadLocal<Boolean> injecting = ThreadLocal.withInitial(() -> false);
 
     private SdlInput() {}
+
+    static void prepareWindow() {
+        // Minimized Windows clients have a 0x0 drawable. Hidden windows retain their framebuffer.
+        DisplayEvents.addPreWindowCreateListener(context -> {
+            int props = context.props();
+            if (!SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FOCUSABLE_BOOLEAN, false)
+                || !SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_MAXIMIZED_BOOLEAN, false)
+                || !SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true)) {
+                throw new IllegalStateException("Cannot configure the SDL test window: " + SDLError.SDL_GetError());
+            }
+        });
+    }
+
+    static void setWindowVisible(boolean visible) {
+        onVideoThread(() -> {
+            long window = requireWindow(mainWindowId());
+            boolean changed = visible
+                ? SDL_SetWindowFocusable(window, true) && SDL_ShowWindow(window) && SDL_RestoreWindow(window)
+                : SDL_HideWindow(window) && SDL_SetWindowFocusable(window, false);
+            if (!changed) {
+                throw new IllegalStateException("Cannot change SDL window visibility: " + SDLError.SDL_GetError());
+            }
+            return null;
+        });
+    }
 
     private static int currentWindowId() {
         return (Integer) field("org.lwjglx.opengl.Display", "sdlWindowId", null, false);
@@ -137,11 +164,6 @@ public final class SdlInput {
     private static int sdlButton(int button) {
         if (button < 0 || button > 4) throw new IllegalArgumentException("SDL supports mouse buttons 0 through 4");
         return button == 0 ? 1 : button == 1 ? 3 : button == 2 ? 2 : button + 1;
-    }
-
-    public static void mouse(int windowId, int x, int y, int button, boolean down) {
-        move(windowId, x, y, false);
-        button(windowId, button, down);
     }
 
     public static void button(int windowId, int button, boolean down) {

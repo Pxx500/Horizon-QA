@@ -1,16 +1,23 @@
 package com.gtnewhorizons.horizonqa.api.gt;
 
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.world.WorldServer;
 
+import com.gtnewhorizons.horizonqa.api.FailureDiagnostic;
 import com.gtnewhorizons.horizonqa.api.GameTestAssertException;
 import com.gtnewhorizons.horizonqa.api.TestPos;
 import com.gtnewhorizons.horizonqa.api.event.MachineFormed;
 import com.gtnewhorizons.horizonqa.api.event.MaintenanceFixed;
 import com.gtnewhorizons.horizonqa.api.event.StructureCheckRan;
 import com.gtnewhorizons.horizonqa.api.event.state.FormedCause;
+import com.gtnewhorizons.horizonqa.api.gt.adapter.GTAdapter;
 import com.gtnewhorizons.horizonqa.internal.TestEventRecorder;
 
+import gregtech.api.interfaces.metatileentity.IMetaTileEntity;
 import gregtech.api.interfaces.tileentity.IGregTechTileEntity;
 import gregtech.api.metatileentity.implementations.MTEHatchEnergy;
 import gregtech.api.metatileentity.implementations.MTEHatchInput;
@@ -19,17 +26,14 @@ import gregtech.api.metatileentity.implementations.MTEHatchInputDebug;
 import gregtech.api.metatileentity.implementations.MTEHatchOutputBus;
 import gregtech.api.metatileentity.implementations.MTEMultiBlockBase;
 import gregtech.api.recipe.RecipeMap;
+import gregtech.api.util.shutdown.ShutDownReason;
 import gregtech.common.tileentities.machines.MTEHatchCraftingInputME;
 import gregtech.common.tileentities.machines.MTEHatchInputME;
 
 /**
- * Facade for a multiblock controller at a fixed world position. Hatch and bus handles are read from the live controller
- * on each call (not cached), so they stay valid across structure rescans.
- *
- * <p>
- * Create with {@link GTNHGameTestHelper#multiblock(TestPos)}. Mod-specific controllers that keep hatches off the
- * standard
- * {@link MTEMultiBlockBase} lists are not covered.
+ * {@link GTNHGameTestHelper#multiblock(TestPos)} binds a controller by position. Each lookup reads
+ * the controller's current hatch and bus lists, so look up handles again after a structure rescan.
+ * Steam buses and other hatches kept outside the standard {@link MTEMultiBlockBase} lists are excluded.
  */
 public final class Multiblock {
 
@@ -46,37 +50,25 @@ public final class Multiblock {
     }
 
     /**
-     * Asserts the controller is fully formed. Runs
-     * {@link MTEMultiBlockBase#checkStructure(boolean, IGregTechTileEntity)} with
-     * {@code forceReset = true} once if the structure is not yet valid, then fails if still unformed.
+     * Forces one structure check only if the controller reports unformed. On success, sets
+     * {@code mStartUpCheck = -1} to prevent a periodic recheck from invalidating later assertions.
+     * Use {@link #forceStructureCheck()} after changing an already formed structure.
      *
      * <p>
-     * Sets {@code mStartUpCheck = -1} on success, disabling the controller's periodic structure-re-check loop for
-     * the remainder of the test. This is intentional: a mid-test re-check could silently un-form the structure and
-     * invalidate subsequent assertions.
-     *
-     * @apiNote On TecTech multiblocks the {@code checkStructure(true)} fallback triggers the standard GT
-     *          structure-check path, which does <em>not</em> call {@code clearHatches_EM()} (TecTech's method
-     *          is not an {@code @Override}). This may leave stale TecTech-specific hatch state if the structure
-     *          was previously formed. Acceptable for v0.1; prefer not to call this on TecTech multis that have
-     *          already been formed once.
+     * On a previously formed TecTech controller, the standard GT check can leave stale hatches
+     * because it skips {@code clearHatches_EM()}.
      */
     public void assertFormed() {
         MTEMultiBlockBase multi = resolveController();
         boolean wasFormed = multi.mMachine;
-        boolean ranCheck = false;
-        if (!multi.mMachine) {
-            runStructureCheck(multi, true);
-            ranCheck = true;
-        }
+        if (!wasFormed) runStructureCheck(multi, true);
         if (!multi.mMachine) {
             throw error(
                 "Multiblock at " + absPos
                     + " is not formed (mMachine=false). Verify the template is placed correctly.");
         }
         multi.mStartUpCheck = -1;
-        FormedCause cause = ranCheck ? FormedCause.FORCED_BY_ASSERTION
-            : (wasFormed ? FormedCause.OBSERVED_ON_FIRST_POLL : FormedCause.FORMED_DURING_WARP);
+        FormedCause cause = wasFormed ? FormedCause.OBSERVED_ON_FIRST_POLL : FormedCause.FORCED_BY_ASSERTION;
         String mteClass = multi.getClass()
             .getSimpleName();
         TestEventRecorder rec = helper.recorder();
@@ -127,23 +119,14 @@ public final class Multiblock {
     }
 
     /**
-     * Negative invariant helper for invalid templates. Asserts unformed immediately, then on every game-test tick,
-     * and marks the test successful at timeout.
-     *
-     * <p>
-     * Pair this with a finite {@code @GameTest(timeoutTicks = ...)}.
+     * Checks immediately and every tick. The test passes at the deadline if the structure never forms,
+     * so set a finite {@code timeoutTicks}.
      */
     public void assertNeverForms() {
         assertNeverForms("Multiblock at " + absPos + " unexpectedly formed");
     }
 
-    /**
-     * Negative invariant helper for invalid templates. Asserts unformed immediately, then on every game-test tick,
-     * and marks the test successful at timeout.
-     *
-     * <p>
-     * Pair this with a finite {@code @GameTest(timeoutTicks = ...)}.
-     */
+    /** Like {@link #assertNeverForms()}, with a custom failure message. */
     public void assertNeverForms(String message) {
         assertNotFormed(message);
         helper.base()
@@ -180,19 +163,13 @@ public final class Multiblock {
     /**
      * Input bus by index in {@link MTEMultiBlockBase#mInputBusses}.
      *
-     * @throws IndexOutOfBoundsException if {@code index} is not in range
-     * @throws GameTestAssertException   if the resolved hatch is an {@link MTEHatchCraftingInputME} (ME crafting
-     *                                   buffer); use {@link #inputs()} to iterate non-ME input buses instead
-     * @apiNote Steam multiblocks ({@code MTESteamMultiBlockBase}) do not populate {@code mInputBusses}; this
-     *          method will throw {@link IndexOutOfBoundsException} on them. Steam multis are not supported in v0.1.
+     * @throws GameTestAssertException if {@code index} is not in range, or if the resolved hatch is an
+     *                                 {@link MTEHatchCraftingInputME} (ME crafting buffer); use {@link #inputs()} to
+     *                                 iterate non-ME input buses instead
      */
     public Bus inputBus(int index) {
         MTEMultiBlockBase multi = resolveController();
-        MTEHatchInputBus hatch = multi.mInputBusses.get(index);
-        if (hatch == null) {
-            throw error(
-                "inputBus[" + index + "] at " + absPos + " is null — hatch list may have been cleared by a re-form");
-        }
+        MTEHatchInputBus hatch = requireHatch(multi.mInputBusses, index, "inputBus");
         if (hatch instanceof MTEHatchCraftingInputME) {
             throw error(
                 "inputBus[" + index
@@ -206,26 +183,17 @@ public final class Multiblock {
     /**
      * Output bus by index in {@link MTEMultiBlockBase#mOutputBusses}.
      *
-     * @throws IndexOutOfBoundsException if {@code index} is not in range
-     * @apiNote Steam multiblocks ({@code MTESteamMultiBlockBase}) do not populate {@code mOutputBusses}; this
-     *          method will throw {@link IndexOutOfBoundsException} on them. Steam multis are not supported in v0.1.
+     * @throws GameTestAssertException if {@code index} is not in range
      */
     public Bus outputBus(int index) {
         MTEMultiBlockBase multi = resolveController();
-        MTEHatchOutputBus hatch = multi.mOutputBusses.get(index);
-        if (hatch == null) {
-            throw error(
-                "outputBus[" + index + "] at " + absPos + " is null — hatch list may have been cleared by a re-form");
-        }
+        MTEHatchOutputBus hatch = requireHatch(multi.mOutputBusses, index, "outputBus");
         return new Bus(hatch.getBaseMetaTileEntity(), "outputBus[" + index + "] at " + absPos, helper.recorder());
     }
 
     /**
-     * All input buses from {@link MTEMultiBlockBase#mInputBusses}, skipping invalid tiles and
-     * {@link MTEHatchCraftingInputME}.
-     *
-     * @apiNote Does not include {@code mDualInputHatches} (ME crafting buffers) or steam input buses
-     *          ({@code mSteamInputs}). ME buffers and steam multis are not supported in v0.1.
+     * Valid buses in {@link MTEMultiBlockBase#mInputBusses}, excluding {@link MTEHatchCraftingInputME}.
+     * ME crafting buffers in {@code mDualInputHatches} are outside this list.
      */
     public BusGroup inputs() {
         MTEMultiBlockBase multi = resolveController();
@@ -238,11 +206,7 @@ public final class Multiblock {
         return group;
     }
 
-    /**
-     * All output buses from {@link MTEMultiBlockBase#mOutputBusses} that are valid.
-     *
-     * @apiNote Does not include steam output buses ({@code mSteamOutputs}). Steam multis are not supported in v0.1.
-     */
+    /** Valid buses in {@link MTEMultiBlockBase#mOutputBusses}. */
     public BusGroup outputs() {
         MTEMultiBlockBase multi = resolveController();
         BusGroup group = new BusGroup("outputs() at " + absPos, absPos);
@@ -254,22 +218,14 @@ public final class Multiblock {
     }
 
     /**
-     * Energy hatch by index in {@link MTEMultiBlockBase#mEnergyHatches}. Controllers that route power only through
-     * other hatch lists need {@link GTNHGameTestHelper#supplyEU} at known coordinates instead.
+     * Indexes only {@link MTEMultiBlockBase#mEnergyHatches}. For TecTech, GT++ or exotic hatches
+     * kept in separate lists, use {@link GTNHGameTestHelper#supplyEU} at the hatch's test-local position.
      *
-     * @throws IndexOutOfBoundsException if {@code index} is not in range
-     * @apiNote Indexes {@code mEnergyHatches} only (standard GT energy). TecTech multis route power through
-     *          {@code eEnergyMulti}, GT++ through {@code mAllEnergyHatches}, and exotic/dynamo hatches go into
-     *          {@code mExoticEnergyHatches} — none of those are covered here. For exotic-energy multiblocks use
-     *          {@link GTNHGameTestHelper#supplyEU} at a known coordinate instead.
+     * @throws GameTestAssertException if {@code index} is not in range
      */
     public Hatch energyHatch(int index) {
         MTEMultiBlockBase multi = resolveController();
-        MTEHatchEnergy hatch = multi.mEnergyHatches.get(index);
-        if (hatch == null) {
-            throw error(
-                "energyHatch[" + index + "] at " + absPos + " is null — hatch list may have been cleared by a re-form");
-        }
+        MTEHatchEnergy hatch = requireHatch(multi.mEnergyHatches, index, "energyHatch");
         return new Hatch(hatch.getBaseMetaTileEntity(), "energyHatch[" + index + "] at " + absPos, helper);
     }
 
@@ -277,24 +233,16 @@ public final class Multiblock {
      * Fluid input hatch by index in {@link MTEMultiBlockBase#mInputHatches}. Supports
      * {@link gregtech.api.metatileentity.implementations.MTEHatchMultiInput} (multi-slot hatches).
      *
-     * @throws IndexOutOfBoundsException if {@code index} is not in range
-     * @throws GameTestAssertException   if the resolved hatch is an {@link MTEHatchInputME} (virtual ME fluid
-     *                                   hatch) or {@link MTEHatchInputDebug}; neither is fillable in the normal
-     *                                   sense. ME fluid hatches are not supported in v0.1.
+     * @throws GameTestAssertException if {@code index} is not in range, or if the hatch is an
+     *                                 {@link MTEHatchInputME} or {@link MTEHatchInputDebug}, which cannot be filled
+     *                                 directly
      */
     public Hatch inputHatch(int index) {
         MTEMultiBlockBase multi = resolveController();
-        MTEHatchInput hatch = multi.mInputHatches.get(index);
-        if (hatch == null) {
-            throw error(
-                "inputHatch[" + index + "] at " + absPos + " is null — hatch list may have been cleared by a re-form");
-        }
+        MTEHatchInput hatch = requireHatch(multi.mInputHatches, index, "inputHatch");
         if (hatch instanceof MTEHatchInputME) {
             throw error(
-                "inputHatch[" + index
-                    + "] at "
-                    + absPos
-                    + " is an ME fluid hatch — filling it is not supported in v0.1");
+                "inputHatch[" + index + "] at " + absPos + " is an ME fluid hatch — filling it is not supported");
         }
         if (hatch instanceof MTEHatchInputDebug) {
             throw error("inputHatch[" + index + "] at " + absPos + " is a debug hatch — it is not fillable");
@@ -329,62 +277,134 @@ public final class Multiblock {
     }
 
     /**
-     * {@link MTEMultiBlockBase#enableWorking()} then time-warps until the machine starts processing
-     * and becomes idle again, with a default tick bound.
+     * Runs {@link #runRecipe(int)} with a budget of {@value #DEFAULT_RUN_TICKS} simulated ticks.
      */
     public void runRecipe() {
         runRecipe(DEFAULT_RUN_TICKS);
     }
 
     /**
-     * {@link MTEMultiBlockBase#enableWorking()} then time-warps until the machine starts processing
-     * and becomes idle again, or until {@code maxTicks} simulated ticks have elapsed.
+     * Enables the controller and waits for processing to start and then return to idle. Startup and
+     * back-to-back recipes share one budget of {@code maxTicks} simulated ticks. Becoming idle on
+     * the last tick succeeds.
      *
      * <p>
-     * Uses a two-phase stop condition: first waits for the machine to become active (recipe found
-     * and started), then waits for it to return to idle (recipe completed). This avoids the false-idle
-     * problem where the machine hasn't yet picked up a recipe on the first tick.
+     * An already active recipe counts as started. A normal shutdown after the last cycle succeeds.
+     * An observed abort still fails if another tile re-enables the controller on the same tick.
+     * A timeout reports elapsed simulated ticks and, if active, the current recipe's progress
+     * and known duration. These observations are independent of event recording.
+     * Assert the expected outputs separately.
      *
-     * @throws GameTestAssertException if the machine never starts processing within {@code maxTicks},
-     *                                 or if it is still active at timeout
+     * @throws GameTestAssertException if processing never starts or remains active at the deadline,
+     *                                 if the controller is lost or replaced, if GregTech reports an abort, or if
+     *                                 processing stops before the expected end without a counted completion
      */
     public void runRecipe(int maxTicks) {
         MTEMultiBlockBase multi = resolveController();
         multi.enableWorking();
-        boolean[] sawActive = { false };
-        TestPos abs = absPos;
-        int simulated = TimeWarpHandler.fastForward(
-            world,
-            helper.originX(),
-            helper.originY(),
-            helper.originZ(),
-            helper.originX() + helper.warpRange(),
-            helper.originY() + helper.warpRange(),
-            helper.originZ() + helper.warpRange(),
-            maxTicks,
-            helper.dynamo(),
-            () -> {
-                TileEntity te = world.getTileEntity(abs.x(), abs.y(), abs.z());
-                if (!(te instanceof IGregTechTileEntity igte)) return true;
-                if (helper.adapter()
-                    .isActive(igte.getMetaTileEntity())) {
-                    sawActive[0] = true;
-                    return false;
-                }
-                return sawActive[0];
-            },
-            helper.recorder(),
-            helper.adapter(),
-            java.util.Collections.singletonList(abs));
+        RecipeRun run = new RecipeRun(multi);
+        int simulated = helper.warp(maxTicks, run, Collections.singletonList(absPos));
+        run.assertFinished(simulated, maxTicks);
+    }
 
-        if (!sawActive[0]) {
-            throw error(
-                "Machine at " + absPos
-                    + " never started processing within "
-                    + simulated
-                    + " ticks (maxTicks="
-                    + maxTicks
-                    + "). Check: recipe inputs present? energy supplied? maintenance fixed?");
+    private enum RecipeState {
+        WAITING,
+        ACTIVE,
+        FINISHED,
+        ABORTED
+    }
+
+    private final class RecipeRun implements TimeWarpHandler.StopCondition {
+
+        private final MTEMultiBlockBase controller;
+        private final GTAdapter gt = helper.adapter();
+        private int lastProgress;
+        private int lastDuration;
+        private long lastRecipesDone;
+        private boolean finalTick;
+        private ShutDownReason shutdown;
+        private RecipeState state = RecipeState.WAITING;
+
+        RecipeRun(MTEMultiBlockBase controller) {
+            this.controller = controller;
+            lastRecipesDone = gt.getRecipesDone(controller);
+            observeProgress(false);
+        }
+
+        private void observeProgress(boolean finalUpdate) {
+            if (state == RecipeState.ABORTED) return;
+            if (gt.isActive(controller)) {
+                lastProgress = gt.getProgressTime(controller);
+                lastDuration = gt.getMaxProgressTime(controller);
+                lastRecipesDone = gt.getRecipesDone(controller);
+                state = RecipeState.ACTIVE;
+            } else if (state == RecipeState.ACTIVE) {
+                shutdown = gt.getRecipeShutdownReason(controller, lastRecipesDone);
+                boolean completed = shutdown == null && gt.reachedRecipeEnd(controller, lastRecipesDone, finalUpdate);
+                state = completed ? RecipeState.FINISHED : RecipeState.ABORTED;
+            }
+        }
+
+        private boolean controllerPresent() {
+            TileEntity te = world.getTileEntity(absPos.x(), absPos.y(), absPos.z());
+            return te instanceof IGregTechTileEntity tile && !te.isInvalid() && tile.getMetaTileEntity() == controller;
+        }
+
+        @Override
+        public void observeController(IMetaTileEntity observed, boolean afterTick) {
+            if (observed != controller || !controllerPresent()) return;
+            observeProgress(afterTick && finalTick);
+            finalTick = !afterTick && gt.isFinalRecipeTick(controller);
+        }
+
+        @Override
+        public boolean shouldStop() {
+            if (!controllerPresent()) return true;
+            observeProgress(false);
+            return state == RecipeState.ABORTED || state == RecipeState.FINISHED;
+        }
+
+        void assertFinished(int simulated, int maxTicks) {
+            String reason;
+            String hint = "";
+            FailureDiagnostic.MachineTimeout timeout = null;
+            if (!controllerPresent()) {
+                reason = "lost its controller";
+            } else if (state == RecipeState.FINISHED) {
+                return;
+            } else if (state == RecipeState.ACTIVE) {
+                reason = "is still active";
+                timeout = new FailureDiagnostic.MachineTimeout(
+                    true,
+                    simulated,
+                    lastProgress,
+                    lastDuration > 0 ? lastDuration : null);
+            } else if (state == RecipeState.WAITING) {
+                shutdown = gt.getRecipeShutdownReason(controller, lastRecipesDone);
+                reason = "never started processing";
+                timeout = new FailureDiagnostic.MachineTimeout(false, simulated, null, null);
+                hint = ". Check recipe inputs, energy supply and maintenance.";
+            } else {
+                reason = shutdown == null ? "stopped early" : "aborted processing";
+            }
+            if (shutdown != null) {
+                reason += " (" + shutdown.getKey() + (shutdown.wasCritical() ? ", critical" : "") + ")";
+            }
+            boolean started = state != RecipeState.WAITING;
+            throw new GameTestAssertException(
+                String.format(
+                    Locale.ROOT,
+                    "Machine at %s %s after %d simulated ticks (maxTicks=%d, started=%b, last progress=%s)%s",
+                    absPos,
+                    reason,
+                    simulated,
+                    maxTicks,
+                    started,
+                    started ? lastProgress + "/" + lastDuration : "unavailable",
+                    hint),
+                absPos,
+                timeout == null ? null
+                    : new FailureDiagnostic(helper.absoluteToRelative(absPos), timeout, helper.recorder()));
         }
     }
 
@@ -420,7 +440,7 @@ public final class Multiblock {
         if (map == null) {
             throw new GameTestAssertException(
                 "Controller at " + absPos
-                    + " does not expose a RecipeMap; withTestRecipe is unsupported for this multi in v0.1",
+                    + " does not expose a RecipeMap; withTestRecipe is unsupported for this multi",
                 absPos);
         }
         return map;
@@ -434,19 +454,31 @@ public final class Multiblock {
         return absPos;
     }
 
+    private <T> T requireHatch(List<T> hatches, int index, String role) {
+        T hatch = index >= 0 && index < hatches.size() ? hatches.get(index) : null;
+        if (hatch != null) return hatch;
+        throw error(
+            "No " + role
+                + "["
+                + index
+                + "] at "
+                + absPos
+                + "; the controller lists "
+                + hatches.size()
+                + ". Check that the structure is formed");
+    }
+
     private MTEMultiBlockBase resolveController() {
         TileEntity te = world.getTileEntity(absPos.x(), absPos.y(), absPos.z());
         if (!(te instanceof IGregTechTileEntity igte)) {
             throw error("No GT tile entity at controller position " + absPos);
         }
-        if (!(igte.getMetaTileEntity() instanceof MTEMultiBlockBase multi)) {
-            throw error(
-                "TE at " + absPos
-                    + " is not an MTEMultiBlockBase (found: "
-                    + igte.getMetaTileEntity()
-                        .getClass()
-                        .getSimpleName()
-                    + ")");
+        var mte = igte.getMetaTileEntity();
+        if (!(mte instanceof MTEMultiBlockBase multi)) {
+            String type = mte == null ? "null"
+                : mte.getClass()
+                    .getSimpleName();
+            throw error("TE at " + absPos + " is not an MTEMultiBlockBase (found: " + type + ")");
         }
         return multi;
     }
@@ -463,10 +495,6 @@ public final class Multiblock {
                 forceReset,
                 nowFormed));
         return nowFormed;
-    }
-
-    private TestPos relPos() {
-        return helper.absoluteToRelative(absPos);
     }
 
     private GameTestAssertException error(String message) {

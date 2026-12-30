@@ -3,6 +3,7 @@ package com.gtnewhorizons.horizonqa.internal;
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.Iterator;
 import java.util.List;
@@ -36,6 +37,7 @@ import com.gtnewhorizons.horizonqa.api.event.TickCallbackStateChanged;
 import com.gtnewhorizons.horizonqa.report.CaseTiming;
 import com.gtnewhorizons.horizonqa.report.StepResult;
 import com.gtnewhorizons.horizonqa.structure.HybridStructureTemplate;
+import com.gtnewhorizons.horizonqa.structure.StructurePlacer;
 
 public class GameTestInstance {
 
@@ -50,13 +52,14 @@ public class GameTestInstance {
     private final int originY;
     private final int originZ;
     private final PlacedStructure structure;
+    private final TestCell cell;
 
     private GameTestStatus status = GameTestStatus.NOT_STARTED;
     private int tickCount = 0;
     private Throwable failureCause;
     private Throwable cleanupFailureCause;
     private String failureContext = "";
-    private GameTestSequence sequence;
+    private SequenceRunner sequence;
     private BooleanSupplier succeedWhen;
     private boolean succeedAtTimeout;
     private final List<EachTickCallback> eachTickCallbacks = new ArrayList<>();
@@ -67,6 +70,7 @@ public class GameTestInstance {
     private int cleanupTicks;
     private Error fatalCleanupFailure;
     private boolean cleaningUp;
+    private Runnable beforeFailureCleanup;
     private final List<String> warnings = new ArrayList<>();
     private final List<String> diagnostics = new ArrayList<>();
     private final TestEventRecorder recorder = new TestEventRecorder();
@@ -98,6 +102,17 @@ public class GameTestInstance {
             TestPos.at(originX, originY, originZ),
             template,
             definition == null ? 0 : definition.getRotation());
+        int rotation = definition == null ? 0 : definition.getRotation();
+        this.cell = TestCell.reserve(
+            definition == null ? "<unknown>" : definition.getTestId(),
+            TestPos.at(originX, originY, originZ),
+            template == null ? 0 : StructurePlacer.placedSizeX(template, rotation),
+            template == null ? 0 : template.getSizeY(),
+            template == null ? 0 : StructurePlacer.placedSizeZ(template, rotation));
+    }
+
+    public TestCell getCell() {
+        return cell;
     }
 
     public void start(WorldServer world) {
@@ -122,7 +137,7 @@ public class GameTestInstance {
             Throwable cause = e.getCause();
             FatalErrors.rethrow(cause);
             fail(cause != null ? cause : e);
-        } catch (Exception e) {
+        } catch (IllegalAccessException | RuntimeException | LinkageError e) {
             fail(e);
         }
     }
@@ -276,7 +291,7 @@ public class GameTestInstance {
             // Log4j's extended stack formatter can load mod classes through the wrong classloader
             LOG.error("Caused by:\n{}", ExceptionUtils.getStackTrace(cause));
         }
-        runCleanup();
+        finishFailure();
     }
 
     private void skip(GameTestAssumptionException assumption) {
@@ -293,14 +308,32 @@ public class GameTestInstance {
         AssertionError lastAssertion = null;
         if (sequence != null) {
             message += ". " + sequence.describeActiveStep(tickCount);
-            GameTestSequence.SequenceStepSnapshot activeStep = sequence.getActiveStep();
+            SequenceRunner.SequenceStepSnapshot activeStep = sequence.getActiveStep();
             if (activeStep != null) lastAssertion = activeStep.lastAssertion();
             sequence.failActiveStep(tickCount);
         }
         failureCause = new GameTestTimeoutException(message, lastAssertion);
         status = GameTestStatus.TIMED_OUT;
         LOG.warn("TIMEOUT  {} - {}", definition.getTestId(), message);
-        runCleanup();
+        finishFailure();
+    }
+
+    void observeFailure(RunOptions options, TestCell cell) {
+        if (options.beforeCleanupObserver() != null) {
+            beforeFailureCleanup = () -> options.beforeCleanupObserver()
+                .accept(this, cell);
+        }
+    }
+
+    private void finishFailure() {
+        try {
+            if (beforeFailureCleanup != null) beforeFailureCleanup.run();
+        } catch (Throwable failure) {
+            FatalErrors.rethrow(failure);
+            LOG.warn("Cannot capture failure state for {}: {}", definition.getTestId(), failure.toString());
+        } finally {
+            runCleanup();
+        }
     }
 
     public void addCleanup(Runnable callback) {
@@ -335,6 +368,7 @@ public class GameTestInstance {
     }
 
     private void runCleanup() {
+        beforeFailureCleanup = null;
         executionTime.finish(isExecutionAborted());
         cleanupTime.start();
         cleaningUp = true;
@@ -404,6 +438,10 @@ public class GameTestInstance {
     private void runSynchronousCleanup() {
         List<Runnable> callbacks = new ArrayList<>(cleanupCallbacks);
         cleanupCallbacks.clear();
+        // A later callback restores what an earlier one saved, so unwind in reverse
+        Collections.reverse(callbacks);
+        // Clear the scratch save last, even if the case never opened a client session
+        if (ScratchWorldMobs.INSTANCE.isRegistered()) callbacks.add(() -> ScratchWorldMobs.INSTANCE.setEnabled(false));
         for (Runnable cb : callbacks) {
             try {
                 cb.run();
@@ -451,7 +489,7 @@ public class GameTestInstance {
         };
     }
 
-    public void setSequence(GameTestSequence seq) {
+    public void setSequence(SequenceRunner seq) {
         if (sequence != null) throw new IllegalStateException("A test can own only one sequence");
         this.sequence = java.util.Objects.requireNonNull(seq, "sequence");
     }

@@ -23,6 +23,7 @@ import com.gtnewhorizons.horizonqa.api.gt.GTNHGameTestHelper;
 import com.gtnewhorizons.horizonqa.report.CaseResult;
 import com.gtnewhorizons.horizonqa.structure.HybridStructureLoader;
 import com.gtnewhorizons.horizonqa.structure.HybridStructureTemplate;
+import com.gtnewhorizons.horizonqa.structure.OverlayResourceLoader;
 import com.gtnewhorizons.horizonqa.structure.StructurePlacer;
 import com.gtnewhorizons.horizonqa.structure.TemplateException;
 
@@ -31,19 +32,30 @@ final class FixturePreparation {
     private static final Logger LOG = LogManager.getLogger("GameTest");
 
     private final GameTestGridLayout grid = new GameTestGridLayout();
+    private final OverlayResourceLoader resourceLoader;
 
-    List<Result> prepare(WorldServer world, List<GameTestDefinition> definitions) {
-        return preparePlans(world, reserve(world, definitions));
+    FixturePreparation() {
+        this(null);
     }
 
-    List<Plan> reserve(WorldServer world, List<GameTestDefinition> definitions) {
+    FixturePreparation(OverlayResourceLoader resourceLoader) {
+        this.resourceLoader = resourceLoader;
+    }
+
+    List<Result> prepare(WorldServer world, List<GameTestDefinition> definitions) {
+        return preparePlans(world, reserve(world, definitions, cell -> {}));
+    }
+
+    List<Plan> reserve(WorldServer world, List<GameTestDefinition> definitions, Consumer<TestCell> onReserved) {
         Objects.requireNonNull(world, "world");
         Objects.requireNonNull(definitions, "definitions");
         if (definitions.isEmpty()) return Collections.emptyList();
 
         List<Plan> plans = new ArrayList<>(definitions.size());
         for (GameTestDefinition definition : definitions) {
-            plans.add(planAllocated(definition));
+            Plan plan = planAllocated(definition);
+            plans.add(plan);
+            onReserved.accept(plan.cell());
         }
         forceArea(world, plans);
         return plans;
@@ -57,10 +69,10 @@ final class FixturePreparation {
         return preparePlans(world, plans).get(0);
     }
 
-    private static HybridStructureTemplate loadTemplate(GameTestDefinition definition) throws IOException {
+    private HybridStructureTemplate loadTemplate(GameTestDefinition definition) throws IOException {
         if (definition.getTemplateName()
             .isEmpty()) return null;
-        return HybridStructureLoader.load(definition.getTemplateName());
+        return HybridStructureLoader.load(definition.getTemplateName(), resourceLoader);
     }
 
     private Plan planAllocated(GameTestDefinition definition) {
@@ -79,7 +91,7 @@ final class FixturePreparation {
         return planLoaded(definition, TestPos.at(origin[0], origin[1], origin[2]), template, sizeX, sizeZ);
     }
 
-    private static Plan planAt(GameTestDefinition definition, TestPos origin) {
+    private Plan planAt(GameTestDefinition definition, TestPos origin) {
         requireRunnable(definition);
         HybridStructureTemplate template;
         try {
@@ -98,7 +110,7 @@ final class FixturePreparation {
     private static Plan planLoaded(GameTestDefinition definition, TestPos origin, HybridStructureTemplate template,
         int sizeX, int sizeZ) {
         int sizeY = template != null ? template.getSizeY() : 0;
-        TestCell cell = cell(definition, origin, sizeX, sizeY, sizeZ);
+        TestCell cell = TestCell.reserve(definition.getTestId(), origin, sizeX, sizeY, sizeZ);
         if (template != null) {
             try {
                 StructurePlacer.validateVerticalBounds(definition.getTemplateName(), origin.y(), sizeY);
@@ -110,24 +122,7 @@ final class FixturePreparation {
     }
 
     private static Plan failedPlan(GameTestDefinition definition, TestPos origin, Throwable error) {
-        return Plan.failed(definition, cell(definition, origin, 0, 0, 0), error);
-    }
-
-    private static TestCell cell(GameTestDefinition definition, TestPos origin, int sizeX, int sizeY, int sizeZ) {
-        int cellSizeX = Math.max(sizeX, GameTestGridLayout.DEFAULT_CELL_SIZE);
-        int cellSizeY = Math.max(sizeY, GameTestGridLayout.DEFAULT_CELL_SIZE);
-        int cellSizeZ = Math.max(sizeZ, GameTestGridLayout.DEFAULT_CELL_SIZE);
-        return new TestCell(
-            definition.getTestId(),
-            origin.x(),
-            origin.y(),
-            origin.z(),
-            origin.x(),
-            origin.y(),
-            origin.z(),
-            origin.x() + cellSizeX - 1,
-            origin.y() + cellSizeY - 1,
-            origin.z() + cellSizeZ - 1);
+        return Plan.failed(definition, TestCell.reserve(definition.getTestId(), origin, 0, 0, 0), error);
     }
 
     private static int placedSizeX(GameTestDefinition definition, HybridStructureTemplate template) {
@@ -179,7 +174,7 @@ final class FixturePreparation {
             throw new IllegalArgumentException("Structure already placed in this lab: " + name);
         }
         try {
-            HybridStructureTemplate template = HybridStructureLoader.load(name);
+            HybridStructureTemplate template = HybridStructureLoader.load(name, resourceLoader);
             int sizeX = StructurePlacer.placedSizeX(template, rotation);
             int sizeZ = StructurePlacer.placedSizeZ(template, rotation);
             int[] at = grid.allocateOrigin(sizeX, sizeZ);
@@ -317,8 +312,7 @@ final class FixturePreparation {
     }
 
     private static void clear(WorldServer world, TestCell cell) {
-        TestCellScanner
-            .preClearWithMargin(world, cell.minX(), cell.minY(), cell.minZ(), cell.maxX(), cell.maxY(), cell.maxZ());
+        GridSweeper.clearWithMargin(world, cell, false);
     }
 
     private static void clearAfterUnexpectedFailure(WorldServer world, TestCell cell, Throwable failure) {

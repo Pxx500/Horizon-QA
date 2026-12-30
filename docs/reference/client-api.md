@@ -9,11 +9,11 @@ Client types live in `com.gtnewhorizons.horizonqa.api.client`. Use the [client t
 
 ## Sessions and target observations
 
-These sessions require automated client mode. For physical keyboard and mouse control, use the separate [manual laboratory API](../guide/client-tests.md#manual-laboratories).
+These sessions require automated client mode. For physical keyboard and mouse control, use the separate [manual laboratory API](../guide/manual-labs.md).
 
 | Entry point | Contract |
 | --- | --- |
-| `ClientTest.scenario(helper)` | Create one fluent scenario backed by one existing sequence and one client session |
+| `ClientTest.scenario(helper)` | Start the test’s single sequence and attach one client session |
 | `ClientTarget.of(description, resolver)` | Store a stable description and lazy `Function<ClientWindow, ClickTarget>` observation |
 | `ClientTarget.point(description, location, ready)` | Resolve a single screen coordinate and check readiness after its rendered frame |
 | `ClickTarget(identity, visibleBounds, ready)` | Describe a live widget/domain identity, its clipped GUI rectangle and actual hit-test readiness |
@@ -22,7 +22,7 @@ These sessions require automated client mode. For physical keyboard and mouse co
 
 Create one scenario per test. It owns the session passed to callbacks and schedules all steps on the same sequence. Register client restoration through the scenario or inside a client setup callback. Other asynchronous teardown may coexist with the session. Ordinary `helper.afterTest` callbacks run on the server thread after all asynchronous teardown.
 
-A `ClientTarget` resolver receives the window currently being observed and runs on the client thread. Return `null` while unavailable and throw for ambiguous or invalid lookup. Resolvers and readiness predicates only observe state. The same target works across main and additional windows. See [live-target rules](../guide/client-tests.md#targets-that-follow-the-live-gui).
+A `ClientTarget` resolver receives the window currently being observed and runs on the client thread. Return `null` while unavailable and throw for ambiguous or invalid lookup. Resolvers and readiness predicates only observe state. The same target works across main and additional windows. See [live-target rules](../guide/client-input.md#targets-that-follow-the-live-gui).
 
 ## Scenario methods
 
@@ -31,9 +31,12 @@ A `ClientTarget` resolver receives the window currently being observed and runs 
 | `sound(enabled)` | Override effective playback on the client thread, restore the run default at teardown, and leave saved volumes intact |
 | `mobs(enabled)` | Allow or block living mobs except template and helper spawns across scratch-world dimensions on the server thread, remove existing mobs when disabling, and disable again at teardown |
 | `useHeldItem()` | Use the equipped item through its configured world-input binding |
+| `lookAt(pos)` | Aim at the center of a test-local `TestPos`, translated by the cell origin |
+| `lookAt(x, y, z)` | Aim at an absolute world point from the player's eyes |
+| `hold(binding, ticks)` | Resolve a `Function<GameSettings, KeyBinding>` on the client and hold its keyboard key or mouse button for a positive number of client ticks |
 | `awaitScreen(type)` | Wait until the active screen has the requested type |
 | `hover(target)` | Move to a live target and wait for its rendered hit test without pressing a button |
-| `click(target)`, `rightClick(target)`, `shiftClick(target)` | Resolve a live target and dispatch a left, right or Shift-left click |
+| `click(target)`, `rightClick(target)`, `shiftClick(target)` | Resolve a live target and hold a left, right or Shift-left press through a rendered frame before release |
 | `scroll(target, delta)` | Dispatch one signed native wheel event at a live target |
 | `drag(target).to(endpoint).overFrames(n)` | Hold the mouse through rendered movement frames and release at the endpoint |
 | `key(code, character)`, `escape()` | Dispatch native key input through the active screen |
@@ -42,9 +45,9 @@ A `ClientTarget` resolver receives the window currently being observed and runs 
 | `client(label, action)`, `server(label, action)` | Run a custom action once on the indicated thread |
 | `serverSteps(register)` | Register a reusable group of server steps on the current sequence before continuing the scenario |
 | `waitTicks(n)` | Delay the next step by a positive number of integrated-server ticks. Accepts `step(label)` and rejects `withinTicks(n)` |
-| `awaitClient(label, assertion)`, `awaitServer(label, assertion)` | Retry assertions on the indicated thread |
+| `awaitClient(label, assertion)`, `awaitServer(label, assertion)` | Retry assertions on the indicated thread. `awaitServer` also accepts a true/false condition. `awaitClient` ignores a returned value, so its callback must assert |
 | `awaitServerAccelerated(label, multiplier, assertion)` | Retry server assertions while requesting accelerated full server ticks |
-| `async(label, action)`, `awaitAsync(label, assertion)` | Await custom asynchronous work once or retry completed assertion failures |
+| `async(label, action)`, `awaitAsync(label, assertion)` | Await custom asynchronous work once, or retry it after an assertion failure or a `false` result |
 | `afterTest(cleanup)` | Register client cleanup when this step executes |
 | `succeed()` | Append the success step and finish authoring |
 
@@ -91,15 +94,15 @@ Scenario target gestures operate on the session's main window. `client` actions 
 | `screen()` / `screen(ScreenType.class)` | Read or assert the bound window's screen inside a client operation |
 | `hover`, `click`, `shiftClick`, `scroll`, `drag`, `key` | Target this window through its input backend, using its GUI coordinate system |
 | `hover(target)` | Wait for the pointer to render over the named target and pass its hit test without clicking |
-| `click(button, target)`, `shiftClick(button, target)` | Resolve a named `ClientTarget` against this window before the click |
+| `click(button, target)`, `shiftClick(button, target)` | Wait for the target to render, repeat the target check with Shift held for a Shift-click, then hold the button through another draw. Changing screens ends the gesture. Cancellation clears held input before the next queued operation |
 | `scroll(delta, target)` | Send one signed wheel event at a named target in this window |
-| `drag(button, target, endpoint, frames)` | Resolve a named start target and a `Function<ClientWindow, Point>` endpoint in this window |
+| `drag(button, target, endpoint, frames)` | Resolve a named start target and a `Function<ClientWindow, Point>` endpoint in this window. Cancellation clears held input before the next queued operation |
 | `resize(width, height)` | Request native resize and await the bound window's own completed frame |
 | `capture(checkpoint)` | Save a completed frame of this window and await the PNG write |
 | `close()` | Close a test-owned additional window. Closing the main game window is rejected |
 | `isOpen()` | Observe whether the original bound window still exists |
 
-Named-target click, Shift-click, scroll and drag conveniences accept a `ClientTarget` and resolve it against the bound `ClientWindow`. Queue an assertion with that window after input to verify its effect. The [multiple-window guide](../guide/client-tests.md#multiple-windows-and-optional-offscreen-support) defines ownership, prerequisites, pixel units and host limitations.
+Named-target click, Shift-click, scroll and drag conveniences accept a `ClientTarget` and resolve it against the bound `ClientWindow`. Queue an assertion with that window after input to verify its effect. The [input and rendering guide](../guide/client-input.md) defines native resize and capture behavior. The [multiple-window section](../guide/client-input.md#multiple-windows-and-optional-offscreen-support) covers ownership, prerequisites, pixel units and host limitations.
 
 ## Low-level main-window operations
 
@@ -109,6 +112,9 @@ Use `ClientTest` for the session and `client.mainWindow()` for gestures. Return 
 |---|---|
 | `screen()` | Real current screen, possibly null, inside a client action |
 | `screen(Class<T>)` | Assert and return its type, with the observed class in failure output |
+| `requestWindowResize(width, height)` | Request a native resize immediately on the client thread. An active click keeps its held input. An active drag aborts immediately. Observe the new dimensions separately |
+| `lookAt(x, y, z)` | Set the player's view toward an absolute world point inside a client callback |
+| `hold(binding, ticks)` | Queue a `KeyBinding` obtained on the client thread with no GUI open. Completes at client END after the release tick |
 | `useHeldItem()` | Press the configured use-item control through normal world input, release it on the next client tick, and complete after processing |
 | `afterTest(Runnable)` | Register client cleanup inside a client action |
 | `capture(checkpoint)` | Await a rendered PNG and obtain its `File` path |
@@ -118,6 +124,8 @@ Use `ClientTest` for the session and `client.mainWindow()` for gestures. Return 
 Return asynchronous operations from the callback so that the scenario waits for them before the next step.
 
 ## Multiplayer scenarios
+
+Import `MultiplayerTest` and `MultiplayerScenario` from `com.gtnewhorizons.horizonqa.api`. Register `com.gtnewhorizons.horizonqa.api.client.MultiplayerClient` handlers on the client only. See the [two-player walkthrough](../guide/multiplayer.md).
 
 Use `MultiplayerTest.scenario(helper)` to build one server-owned sequence. Select clients by launcher username or by position in `--players` (starting at zero). In this example the launcher supplies Alice and Bob, and the fixture has already placed them where they can see one another:
 
@@ -146,11 +154,27 @@ Client actions preserve the same verdicts as server steps, including when a comp
 
 Use `server(label, action)` for fixture setup and `awaitServer(label, assertion)` for checks on the server. Each scenario positions its own players. Register restoration of positions, rotations and inventory before changing them. The scenario registers cleanup for the participating clients.
 
-When a step expires, the server withdraws unread actions. A client that has already claimed an action closes its operation queue and waits for both the returned stage and session teardown before acknowledging cleanup. Return a stage that covers all of the work. An outstanding stage or missing acknowledgement after 500 server ticks aborts the run before the next case.
+The server withdraws unread actions as soon as the sequence ends, including on timeout, before any asynchronous cleanup starts. A client that has already claimed an action closes its operation queue and waits for both the returned stage and session teardown before acknowledging cleanup. Return a stage that covers all of the work. An outstanding stage or missing acknowledgement after 500 server ticks aborts the run before the next case.
 
 For a failed or timed-out case, inspect JUnit output for each player's last screen, action, pending request and final capture path when a frame is available.
 
 Action IDs must be namespaced and arguments must be non-null. The builder checks these when you schedule the step.
+
+### Same-tick input
+
+Use `sameTick` when two or more players must act before any client sees the result. For example, after both clients see the last apple in a shared chest, each sends a shift-click.
+
+```java
+scenario.sameTick(
+    new MultiplayerScenario.Action(alice, TAKE_APPLE, "", C0EPacketClickWindow.class),
+    new MultiplayerScenario.Action(bob, TAKE_APPLE, "", C0EPacketClickWindow.class))
+    .server("one apple remains across both inventories and the chest", this::checkTotal)
+    .succeed();
+```
+
+Each action takes a distinct player, a registered action ID and a string argument. The optional fourth argument asserts that a packet of that type was processed for that player during the release tick. The step has a 100-server-tick budget. Return from the callback or complete its stage as soon as the input has been sent. Waiting for the server to acknowledge it inside the action would deadlock the barrier. Use a subsequent `await` or `awaitServer` for the resulting state.
+
+Each client sends start and end markers on its gameplay connection. The server holds ordinary inbound packets at each start marker until all end markers arrive. File replies alone cannot release the queues. At the next tick start it releases all participating queues and checks that every end marker was reached by tick end. The order of players within that tick is unspecified. Priority traffic such as keep-alives continues while waiting. A failure, timeout or disconnect releases the queues and fails the step. The same mechanism runs in [CI and live multiplayer](../guide/live-testing.md#live-multiplayer).
 
 ### Leaving and rejoining
 

@@ -1,27 +1,28 @@
 package com.gtnewhorizons.horizonqa.api.gt;
 
+import java.util.Collections;
+import java.util.List;
+
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.world.WorldServer;
-import net.minecraftforge.common.util.ForgeDirection;
 import net.minecraftforge.fluids.FluidRegistry;
 import net.minecraftforge.fluids.FluidStack;
-import net.minecraftforge.fluids.IFluidHandler;
 
+import com.gtnewhorizons.horizonqa.api.FailureDiagnostic;
 import com.gtnewhorizons.horizonqa.api.GameTestAssertException;
 import com.gtnewhorizons.horizonqa.api.GameTestHelper;
 import com.gtnewhorizons.horizonqa.api.TestPos;
 import com.gtnewhorizons.horizonqa.api.event.CleanroomEfficiencyChanged;
 import com.gtnewhorizons.horizonqa.api.event.EUSupplyJobRegistered;
-import com.gtnewhorizons.horizonqa.api.event.HatchFilled;
 import com.gtnewhorizons.horizonqa.api.event.MachineExploded;
 import com.gtnewhorizons.horizonqa.api.event.PollutionEmitted;
-import com.gtnewhorizons.horizonqa.api.event.ProgrammedCircuitSet;
 import com.gtnewhorizons.horizonqa.api.event.state.ExplodedCause;
 import com.gtnewhorizons.horizonqa.api.gt.adapter.GT5UnofficialAdapter;
 import com.gtnewhorizons.horizonqa.api.gt.adapter.GTAdapter;
+import com.gtnewhorizons.horizonqa.internal.TestCell;
 import com.gtnewhorizons.horizonqa.internal.TestEventRecorder;
 
 import cpw.mods.fml.common.Loader;
@@ -32,25 +33,21 @@ import gregtech.api.metatileentity.implementations.MTEMultiBlockBase;
 import gregtech.api.recipe.RecipeMap;
 import gregtech.api.util.GTRecipe;
 import gregtech.api.util.GTRecipeBuilder;
-import gregtech.api.util.GTUtility;
 
 /**
  * GT-specific test helper returned by {@link GameTestHelper#gtnh()}.
  *
  * <p>
- * All {@link TestPos} arguments use <em>test-local (relative)</em> coordinates — the same
- * convention as the int-coordinate overloads on {@link GameTestHelper}. Internally they are
- * converted to world-absolute coordinates via {@link GameTestHelper#absolute}.
+ * Use test-local positions from {@link GameTestHelper#pos(String)} for machines, hatches and buses.
+ * The watch list passed to {@link #fastForwardTicks(int, java.util.List)} requires world coordinates
+ * from {@link GameTestHelper#absolute(String)}.
  *
  * <p>
- * Time-warping ({@link #fastForwardTicks}/{@link #runUntilMachineIdle}) is fully synchronous:
- * GT tile entities in the test region are force-ticked without advancing global server time, so
- * recipe completion tests finish in milliseconds of wall-clock time.
+ * Time-warp ticks GregTech tiles synchronously without advancing global server time.
+ * {@link #runUntilMachineIdle(TestPos, int)} can return immediately for an idle machine.
+ * Use {@link Multiblock#runRecipe(int)} to require processing to start and finish, then check the output.
  */
 public class GTNHGameTestHelper {
-
-    /** Blocks in each axis from the test origin included in the fast-forward region. */
-    private static final int DEFAULT_WARP_RANGE = 32;
 
     private final GameTestHelper base;
     private final WorldServer world;
@@ -61,14 +58,16 @@ public class GTNHGameTestHelper {
     private final VirtualEUDynamo dynamo;
     private final long pollutionBefore;
 
-    private int warpRange = DEFAULT_WARP_RANGE;
+    /** Inclusive end of the fast-forward region, which starts at the origin. */
+    private TestPos warpEnd;
 
-    public GTNHGameTestHelper(GameTestHelper base, WorldServer world, int originX, int originY, int originZ) {
+    public GTNHGameTestHelper(GameTestHelper base, WorldServer world, TestCell cell) {
         this.base = base;
         this.world = world;
-        this.originX = originX;
-        this.originY = originY;
-        this.originZ = originZ;
+        this.originX = cell.originX();
+        this.originY = cell.originY();
+        this.originZ = cell.originZ();
+        this.warpEnd = TestPos.at(cell.maxX(), cell.maxY(), cell.maxZ());
         this.recorder = (TestEventRecorder) base.getRecorder();
         this.dynamo = new VirtualEUDynamo(recorder);
         this.pollutionBefore = getPollutionAtOrigin();
@@ -125,6 +124,13 @@ public class GTNHGameTestHelper {
         }
     }
 
+    /** Prepare a tile entity for removal by the grid sweep. */
+    public static void prepareRemoval(TileEntity tile) {
+        if (Loader.isModLoaded("gregtech_nh") && tile instanceof IGregTechTileEntity gregTechTile) {
+            gtAdapter().prepareRemoval(gregTechTile);
+        }
+    }
+
     private static GTAdapter gtAdapter() {
         return AdapterHolder.INSTANCE;
     }
@@ -134,33 +140,34 @@ public class GTNHGameTestHelper {
         private static final GTAdapter INSTANCE = new GT5UnofficialAdapter();
     }
 
-    int originX() {
-        return originX;
-    }
-
-    int originY() {
-        return originY;
-    }
-
-    int originZ() {
-        return originZ;
-    }
-
-    int warpRange() {
-        return warpRange;
-    }
-
-    VirtualEUDynamo dynamo() {
-        return dynamo;
-    }
-
     /**
-     * Override the default 32-block fast-forward region. Increase for very large multiblocks
-     * (e.g. Fusion Reactors) whose hatches extend far from the controller.
+     * Replace the fast-forward region with {@code blocks} blocks along each positive axis from the test origin.
+     *
+     * <p>
+     * The default region is the test's own cell, which always contains the whole template. Tests in a batch run side
+     * by side, so a larger region also advances the machines of neighboring tests.
      */
     public GTNHGameTestHelper withWarpRange(int blocks) {
-        this.warpRange = blocks;
+        if (blocks < 0) throw new IllegalArgumentException("Warp range must not be negative");
+        this.warpEnd = TestPos.at(originX + blocks, originY + blocks, originZ + blocks);
         return this;
+    }
+
+    int warp(int ticks, TimeWarpHandler.StopCondition stopCondition, List<TestPos> watchedAbs) {
+        return TimeWarpHandler.fastForward(
+            world,
+            originX,
+            originY,
+            originZ,
+            warpEnd.x(),
+            warpEnd.y(),
+            warpEnd.z(),
+            ticks,
+            dynamo,
+            stopCondition,
+            recorder,
+            gtAdapter(),
+            watchedAbs);
     }
 
     /**
@@ -205,68 +212,60 @@ public class GTNHGameTestHelper {
      * once per simulated tick before the GT TE pass.
      */
     public void fastForwardTicks(int ticks) {
-        fastForwardTicks(ticks, java.util.Collections.emptyList());
+        fastForwardTicks(ticks, Collections.emptyList());
     }
 
     /**
      * Same as {@link #fastForwardTicks(int)} but registers {@code watchedControllersAbs} (world-absolute positions)
      * with the warp differ so per-tick recipe / formation / maintenance / explosion transitions are emitted as
-     * {@link com.gtnewhorizons.horizonqa.api.event.TestEvent}s into the per-test recorder.
+     * {@link com.gtnewhorizons.horizonqa.api.event.TestEvent}s into the per-test recorder. Each distinct position
+     * is watched once, in the order of its first appearance.
+     *
+     * @throws IllegalArgumentException if a watched position holds no multiblock controller at warp start, even
+     *                                  with event recording disabled
      */
-    public void fastForwardTicks(int ticks, java.util.List<TestPos> watchedControllersAbs) {
-        GTAdapter gt = gtAdapter();
-        TimeWarpHandler.fastForward(
-            world,
-            originX,
-            originY,
-            originZ,
-            originX + warpRange,
-            originY + warpRange,
-            originZ + warpRange,
-            ticks,
-            dynamo,
-            null,
-            recorder,
-            gt,
-            watchedControllersAbs);
+    public void fastForwardTicks(int ticks, List<TestPos> watchedControllersAbs) {
+        warp(ticks, null, watchedControllersAbs);
     }
 
     /**
      * Fast-forward the test region until the machine at {@code relPos} reports {@code isActive()
      * == false}, or until {@code timeoutTicks} simulated ticks have elapsed. Throws
-     * {@link GameTestAssertException} if the machine is still active at timeout.
+     * {@link GameTestAssertException} if the machine is still active at timeout, or if there is no
+     * GregTech machine at {@code relPos} before or after the warp.
+     * The diagnostic includes elapsed ticks and the controller's last progress and recipe duration,
+     * even when event recording is disabled.
      */
     public void runUntilMachineIdle(TestPos relPos, int timeoutTicks) {
+        requireMetaTileEntity(relPos);
         TestPos abs = base.absolute(relPos.x(), relPos.y(), relPos.z());
         GTAdapter gt = gtAdapter();
-        int simulated = TimeWarpHandler.fastForward(
-            world,
-            originX,
-            originY,
-            originZ,
-            originX + warpRange,
-            originY + warpRange,
-            originZ + warpRange,
-            timeoutTicks,
-            dynamo,
-            () -> {
-                TileEntity te = world.getTileEntity(abs.x(), abs.y(), abs.z());
-                return !(te instanceof IGregTechTileEntity igte) || !gt.isActive(igte.getMetaTileEntity());
-            },
-            recorder,
-            gt,
-            java.util.Collections.singletonList(abs));
+        int simulated = warp(timeoutTicks, () -> {
+            TileEntity te = world.getTileEntity(abs.x(), abs.y(), abs.z());
+            return !(te instanceof IGregTechTileEntity igte) || !gt.isActive(igte.getMetaTileEntity());
+        }, Collections.singletonList(abs));
 
-        TileEntity te = world.getTileEntity(abs.x(), abs.y(), abs.z());
-        if (te instanceof IGregTechTileEntity igte && gt.isActive(igte.getMetaTileEntity())) {
-            throw error(
+        IMetaTileEntity controller = requireMetaTileEntity(relPos);
+        if (gt.isActive(controller)) {
+            int progress = gt.getProgressTime(controller);
+            int duration = gt.getMaxProgressTime(controller);
+            FailureDiagnostic.MachineTimeout timeout = new FailureDiagnostic.MachineTimeout(
+                true,
+                simulated,
+                progress,
+                duration > 0 ? duration : null);
+            throw new GameTestAssertException(
                 "Machine at " + relPos
                     + " is still active after "
                     + simulated
                     + " simulated ticks (timeout="
                     + timeoutTicks
-                    + ")",
-                relPos);
+                    + "), progress="
+                    + progress
+                    + (duration > 0 ? "/" + duration : "")
+                    + " ticks",
+                abs,
+                new FailureDiagnostic(relPos, timeout, recorder));
         }
     }
 
@@ -280,8 +279,10 @@ public class GTNHGameTestHelper {
      * @param voltage       EU per packet (e.g. 1920 for EV)
      * @param amperage      amps per tick
      * @param durationTicks number of simulated ticks to sustain the supply
+     * @throws GameTestAssertException if there is no GregTech machine at {@code relPos}
      */
     public void supplyEU(TestPos relPos, long voltage, long amperage, int durationTicks) {
+        requireMetaTileEntity(relPos);
         TestPos abs = base.absolute(relPos.x(), relPos.y(), relPos.z());
         dynamo.addJob(world, abs.x(), abs.y(), abs.z(), voltage, amperage, durationTicks);
         recorder.record(
@@ -307,7 +308,8 @@ public class GTNHGameTestHelper {
 
     /**
      * Assert that the block at {@code relPos} is no longer a GT tile entity — i.e. the machine
-     * exploded and was replaced by air or debris.
+     * exploded and was replaced by air or debris. A position that never held a machine also passes, so check the
+     * machine with {@link #gtTile} before triggering the explosion.
      */
     public void assertMachineExploded(TestPos relPos) {
         TestPos abs = base.absolute(relPos.x(), relPos.y(), relPos.z());
@@ -351,47 +353,8 @@ public class GTNHGameTestHelper {
      * bypass the {@code mTickTimer > 5} guard in {@code BaseMetaTileEntity}.
      */
     public void fillHatch(TestPos relPos, FluidStack fluidStack) {
-        TestPos abs = base.absolute(relPos.x(), relPos.y(), relPos.z());
-        TileEntity te = world.getTileEntity(abs.x(), abs.y(), abs.z());
-
-        IFluidHandler handler;
-        if (te instanceof IGregTechTileEntity igte) {
-            handler = igte.getMetaTileEntity();
-        } else if (te instanceof IFluidHandler fh) {
-            handler = fh;
-        } else {
-            throw error(
-                "No IFluidHandler at " + relPos
-                    + " (found: "
-                    + (te != null ? te.getClass()
-                        .getSimpleName() : "null")
-                    + ")",
-                relPos);
-        }
-
-        int filled = handler.fill(ForgeDirection.UNKNOWN, fluidStack, true);
-        if (filled < fluidStack.amount) {
-            throw error(
-                "Could not fill " + fluidStack.amount
-                    + " mB of '"
-                    + fluidStack.getLocalizedName()
-                    + "' into hatch at "
-                    + relPos
-                    + "; only "
-                    + filled
-                    + " mB accepted",
-                relPos);
-        }
-        final int finalFilled = filled;
-        final FluidStack fs = fluidStack;
-        recorder.record(
-            () -> new HatchFilled(
-                recorder.clock()
-                    .tick(),
-                abs,
-                FluidRegistry.getFluidName(fs),
-                fs.amount,
-                finalFilled));
+        if (tileAt(relPos) instanceof IGregTechTileEntity igte) hatch(igte, relPos).fill(fluidStack);
+        else base.insertFluid(relPos, fluidStack);
     }
 
     /**
@@ -403,33 +366,21 @@ public class GTNHGameTestHelper {
      * to bypass the {@code mTickTimer > 5} guard in {@code BaseMetaTileEntity}.
      */
     public void assertFluidInHatch(TestPos relPos, String fluidName, int amount) {
-        TestPos abs = base.absolute(relPos.x(), relPos.y(), relPos.z());
-        TileEntity te = world.getTileEntity(abs.x(), abs.y(), abs.z());
         FluidStack expected = FluidRegistry.getFluidStack(fluidName, amount);
         if (expected == null) {
             throw new IllegalArgumentException("Unknown fluid registry name: " + fluidName);
         }
-        IFluidHandler handler;
-        if (te instanceof IGregTechTileEntity igte) {
-            handler = igte.getMetaTileEntity();
-        } else if (te instanceof IFluidHandler fh) {
-            handler = fh;
-        } else {
-            throw error(
-                "No IFluidHandler at " + relPos
-                    + " (found: "
-                    + (te != null ? te.getClass()
-                        .getSimpleName() : "null")
-                    + ")",
-                relPos);
-        }
-        FluidStack drained = handler.drain(ForgeDirection.UNKNOWN, expected.copy(), false);
-        if (drained == null || drained.getFluidID() != expected.getFluidID() || drained.amount < amount) {
-            String actual = drained != null ? drained.amount + " mB " + drained.getLocalizedName() : "<empty>";
-            throw error(
-                "Expected " + amount + " mB of '" + fluidName + "' in hatch at " + relPos + " but found " + actual,
-                relPos);
-        }
+        if (tileAt(relPos) instanceof IGregTechTileEntity igte) hatch(igte, relPos).assertContains(expected);
+        else base.assertFluidTank(relPos, expected);
+    }
+
+    private Hatch hatch(IGregTechTileEntity tile, TestPos relPos) {
+        return new Hatch(tile, "hatch at " + relPos, null, recorder);
+    }
+
+    private TileEntity tileAt(TestPos relPos) {
+        TestPos abs = base.absolute(relPos.x(), relPos.y(), relPos.z());
+        return world.getTileEntity(abs.x(), abs.y(), abs.z());
     }
 
     /**
@@ -442,31 +393,7 @@ public class GTNHGameTestHelper {
      * @throws GameTestAssertException  if the tile at {@code relPos} is not a GT input bus
      */
     public void insertProgrammedCircuit(TestPos relPos, int config) {
-        ItemStack circuit = GTUtility.getIntegratedCircuit(config);
-        if (circuit == null) {
-            throw new IllegalArgumentException("GTUtility.getIntegratedCircuit returned null for config " + config);
-        }
-        IMetaTileEntity mte = requireMetaTileEntity(relPos);
-        if (!(mte instanceof IConfigurationCircuitSupport circuitSupport)) {
-            throw error(
-                "TE at " + relPos
-                    + " does not support configuration circuits (found: "
-                    + mte.getClass()
-                        .getSimpleName()
-                    + ")",
-                relPos);
-        }
-        if (!circuitSupport.allowSelectCircuit()) {
-            throw error("TE at " + relPos + " has circuit support disabled", relPos);
-        }
-        mte.setInventorySlotContents(circuitSupport.getCircuitSlot(), circuit);
-        TestPos absC = base.absolute(relPos.x(), relPos.y(), relPos.z());
-        recorder.record(
-            () -> new ProgrammedCircuitSet(
-                recorder.clock()
-                    .tick(),
-                absC,
-                config));
+        new Bus(requireGTTE(relPos), "bus at " + relPos, recorder).programmedCircuit(config);
     }
 
     /**
@@ -549,9 +476,8 @@ public class GTNHGameTestHelper {
     }
 
     /**
-     * Controller at {@code relPos} (test-local coordinates). {@link Multiblock} reads hatch lists from the live tile
-     * each
-     * time.
+     * Access the controller at the test-local position {@code relPos}. {@link Multiblock} reads
+     * the live controller's hatch lists on each access.
      */
     public Multiblock multiblock(TestPos relPos) {
         TestPos abs = base.absolute(relPos.x(), relPos.y(), relPos.z());
@@ -591,19 +517,13 @@ public class GTNHGameTestHelper {
         withTestRecipe(multi, recipe);
     }
 
-    /** Registers a supply job using world-absolute coordinates. Used by {@link Hatch#supply}. */
-    void supplyEUAbsolute(int absX, int absY, int absZ, long voltage, long amperage, int durationTicks) {
-        dynamo.addJob(world, absX, absY, absZ, voltage, amperage, durationTicks);
-    }
-
     /** Test-local coordinates from a world-absolute {@link TestPos}. */
     TestPos absoluteToRelative(TestPos abs) {
         return new TestPos(abs.x() - originX, abs.y() - originY, abs.z() - originZ);
     }
 
     private IGregTechTileEntity requireGTTE(TestPos relPos) {
-        TestPos abs = base.absolute(relPos.x(), relPos.y(), relPos.z());
-        TileEntity te = world.getTileEntity(abs.x(), abs.y(), abs.z());
+        TileEntity te = tileAt(relPos);
         if (!(te instanceof IGregTechTileEntity igte)) {
             throw error(
                 "Expected an IGregTechTileEntity at " + relPos

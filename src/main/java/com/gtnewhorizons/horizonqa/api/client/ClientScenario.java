@@ -3,19 +3,24 @@ package com.gtnewhorizons.horizonqa.api.client;
 import java.awt.Point;
 import java.util.Objects;
 import java.util.concurrent.CompletionStage;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
 import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.settings.GameSettings;
+import net.minecraft.client.settings.KeyBinding;
 
+import com.gtnewhorizons.horizonqa.api.GameTestHelper;
 import com.gtnewhorizons.horizonqa.api.ServerSteps;
+import com.gtnewhorizons.horizonqa.api.TestPos;
 import com.gtnewhorizons.horizonqa.client.ClientTestRuntime;
 import com.gtnewhorizons.horizonqa.client.FrameCapture;
 import com.gtnewhorizons.horizonqa.client.LwjglInput;
 import com.gtnewhorizons.horizonqa.client.LwjglWindow;
-import com.gtnewhorizons.horizonqa.internal.GameTestSequence;
-import com.gtnewhorizons.horizonqa.internal.GameTestSequence.StepOperation;
 import com.gtnewhorizons.horizonqa.internal.ScratchWorldMobs;
+import com.gtnewhorizons.horizonqa.internal.SequenceRunner;
+import com.gtnewhorizons.horizonqa.internal.SequenceRunner.StepOperation;
 
 /**
  * Fluent authoring for one client test, backed by its existing server-owned sequence.
@@ -28,7 +33,8 @@ public final class ClientScenario {
 
     private static final int DEFAULT_TIMEOUT_TICKS = 100;
 
-    private final GameTestSequence sequence;
+    private final GameTestHelper helper;
+    private final SequenceRunner sequence;
     private final ClientTest session;
     private int defaultTimeout = DEFAULT_TIMEOUT_TICKS;
     private Integer nextTimeout;
@@ -36,7 +42,8 @@ public final class ClientScenario {
     private boolean finished;
     private DragStep pendingDrag;
 
-    ClientScenario(GameTestSequence sequence, ClientTest session) {
+    ClientScenario(GameTestHelper helper, SequenceRunner sequence, ClientTest session) {
+        this.helper = helper;
         this.sequence = Objects.requireNonNull(sequence, "sequence");
         this.session = Objects.requireNonNull(session, "session");
     }
@@ -79,6 +86,24 @@ public final class ClientScenario {
      */
     public ClientScenario mobs(boolean enabled) {
         return server("mobs " + enabled, () -> ScratchWorldMobs.INSTANCE.setEnabled(enabled));
+    }
+
+    /** Aims from the player's eyes at the center of a test-local block, including the cell origin. */
+    public ClientScenario lookAt(TestPos pos) {
+        TestPos target = helper.absolute(pos);
+        return lookAt(target.x() + 0.5, target.y() + 0.5, target.z() + 0.5);
+    }
+
+    /** Aims at an absolute world point on the client thread. */
+    public ClientScenario lookAt(double x, double y, double z) {
+        return client("look at " + x + ", " + y + ", " + z, c -> c.lookAt(x, y, z));
+    }
+
+    /** Resolves the keyboard or mouse binding on the client and holds it for the given positive number of ticks. */
+    public ClientScenario hold(Function<GameSettings, KeyBinding> binding, int ticks) {
+        Objects.requireNonNull(binding, "binding");
+        validateTicks(ticks);
+        return async(StepOperation.CLIENT_ACTION, "hold binding for " + ticks + " ticks", c -> c.hold(binding, ticks));
     }
 
     /** Uses the equipped item through its configured world-input binding */
@@ -190,7 +215,11 @@ public final class ClientScenario {
         return async(StepOperation.CLIENT_ACTION, label, c -> c.run(action));
     }
 
-    /** Retries client-thread assertions until they pass, with at most one attempt in flight */
+    /**
+     * Retries client-thread assertions until they pass, with at most one attempt in flight.
+     * The callback must assert. A true/false result is ignored, so {@code c -> c.mainWindow().isOpen()} would pass at
+     * once
+     */
     public ClientScenario awaitClient(String label, Consumer<ClientTest> assertion) {
         Objects.requireNonNull(assertion, "assertion");
         return awaitAsync(StepOperation.CLIENT_WAIT, label, c -> c.run(assertion));
@@ -243,6 +272,11 @@ public final class ClientScenario {
         return this;
     }
 
+    /** Waits at END until the server condition returns true, using the next or default bounded-step budget */
+    public ClientScenario awaitServer(String label, BooleanSupplier condition) {
+        return awaitServer(label, SequenceRunner.asAssertion(condition));
+    }
+
     /**
      * Waits on server state while requesting 1 to 100 full server ticks per normal loop iteration in CI.
      * The next/default budget still counts simulated server ticks. Other steps retain their normal rate.
@@ -254,6 +288,11 @@ public final class ClientScenario {
         Objects.requireNonNull(assertion, "assertion");
         sequence.thenWaitUntilAccelerated(takeLabel(label), takeTimeout(), multiplier, assertion);
         return this;
+    }
+
+    /** Like the assertion form, but waits until the server condition returns true */
+    public ClientScenario awaitServerAccelerated(String label, int multiplier, BooleanSupplier condition) {
+        return awaitServerAccelerated(label, multiplier, SequenceRunner.asAssertion(condition));
     }
 
     /**

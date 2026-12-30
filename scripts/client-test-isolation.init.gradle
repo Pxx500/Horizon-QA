@@ -32,6 +32,53 @@ if (launchReport) {
 }
 
 class HorizonQaRuntime {
+    static void copyBaseline(File root, Map watched, Map snapshots, Map outputJars) {
+        java.nio.file.Files.createDirectory(root.toPath())
+        ['mod', 'test'].each { kind -> java.nio.file.Files.createDirectory(new File(root, kind).toPath()) }
+        watched.each { output, kind ->
+            def destination = new File(root, kind).toPath()
+            def snapshot = snapshots[output] ?: snapshots[outputJars[output]]
+            if (!snapshot?.exists() || !(output.isDirectory() || (output.isFile() && output.name.endsWith('.jar')))) {
+                throw new GradleException("Expected a compiled output on the runtime classpath: " + output)
+            }
+            if (snapshot.isDirectory()) {
+                snapshot.eachFileRecurse(groovy.io.FileType.FILES) { file ->
+                    def target = destination.resolve(snapshot.toPath().relativize(file.toPath()))
+                    java.nio.file.Files.createDirectories(target.parent)
+                    java.nio.file.Files.copy(file.toPath(), target)
+                }
+            } else {
+                new java.util.zip.ZipFile(snapshot).withCloseable { jar ->
+                    if (output.isDirectory()) {
+                        // RFG launches development JARs. Select only the entries from this output directory.
+                        output.eachFileRecurse(groovy.io.FileType.FILES) { file ->
+                            def name = output.toPath().relativize(file.toPath()).toString().replace(File.separatorChar, '/' as char)
+                            def entry = jar.getEntry(name)
+                            if (entry == null) throw new GradleException("Missing live output in " + snapshot + ": " + name)
+                            copyEntry(jar, entry, destination)
+                        }
+                    } else {
+                        // Keep this filter in sync with inventory() in hqa-live.py
+                        jar.entries().each { entry ->
+                            if (!entry.directory && !(entry.name ==~ /(?i)META-INF\/(MANIFEST\.MF|[^\/]*\.(SF|DSA|RSA))/)) {
+                                copyEntry(jar, entry, destination)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void copyEntry(java.util.zip.ZipFile jar, java.util.zip.ZipEntry entry, java.nio.file.Path destination) {
+        def name = entry.name
+        if (name.contains('\\') || name.contains(':') || name.split('/', -1).any { it in ['', '.', '..'] })
+            throw new GradleException("Invalid watched JAR entry: " + name)
+        def target = destination.resolve(name)
+        java.nio.file.Files.createDirectories(target.parent)
+        jar.getInputStream(entry).withCloseable { stream -> java.nio.file.Files.copy(stream, target) }
+    }
+
     static void check(Collection<File> entries, File expected = null) {
         def urls = entries.collect { it.toURI().toURL() } as URL[]
         // Inspect resources without loading the consumer's classes into Gradle
@@ -100,6 +147,25 @@ gradle.projectsEvaluated {
     def buildRoots = gradle.rootProject.allprojects.collect {
         it.layout.buildDirectory.get().asFile.canonicalFile
     }
+    def liveOutputs = properties['horizonQaLiveOutputs']
+    def watched = [:]
+    def outputJars = [:]
+    if (liveOutputs) {
+        gradle.rootProject.allprojects.each { project ->
+            if (project.plugins.hasPlugin('java')) {
+                def archive = project.tasks.named('jar').get().archiveFile.get().asFile.canonicalFile
+                project.sourceSets.main.output.files.each { outputJars[it.canonicalFile] = archive }
+            }
+        }
+        def manifest = gradle.rootProject.layout.projectDirectory.file(liveOutputs)
+        def roots = new groovy.json.JsonSlurper().parseText(gradle.rootProject.providers.fileContents(manifest).asText.get())
+        ['mod', 'test'].each { kind ->
+            roots[kind].each { path ->
+                def output = new File(path).canonicalFile
+                if (watched.put(output, kind) != null) throw new GradleException("Duplicate live output: " + output)
+            }
+        }
+    }
     def services = gradle.rootProject.objects.newInstance(ClientIsolationServices)
     clientTask.doFirst { task ->
         // Dependencies have finished. Resolve before replacing the collection so their build ordering is retained
@@ -110,9 +176,10 @@ gradle.projectsEvaluated {
         if (runtimeMods != null) HorizonQaRuntime.check(runtimeMods.files)
         else HorizonQaRuntime.check(originalClasspath, developmentJar)
         def isolatedClasspath = []
+        def liveSnapshots = [:]
         int copiedEntries = 0
         originalClasspath.eachWithIndex { source, index ->
-            if (!buildRoots.any { source.canonicalFile.toPath().startsWith(it.toPath()) }) {
+            if (!watched.containsKey(source.canonicalFile) && !buildRoots.any { source.canonicalFile.toPath().startsWith(it.toPath()) }) {
                 isolatedClasspath.add(source)
                 return
             }
@@ -128,7 +195,30 @@ gradle.projectsEvaluated {
                 java.nio.file.Files.copy(source.toPath(), snapshot.toPath())
             }
             // Absent optional output directories remain absent even if a later build creates them
+            if (liveOutputs) liveSnapshots[source.canonicalFile] = snapshot
             isolatedClasspath.add(snapshot)
+        }
+        if (liveOutputs) {
+            // FullPack preparation has already installed runtimeMods and the local reobfJar into game/mods.
+            // Neither is on the server's empty -jar classpath. Freeze these inputs before releasing the build lock.
+            if (runtimeMods != null) {
+                watched.keySet().each { source ->
+                    if (source.isFile() && source.name.endsWith('.jar') && !liveSnapshots.containsKey(source)) {
+                        def snapshot = new File(snapshotRoot, 'mods/' + copiedEntries++ + '/' + source.name)
+                        java.nio.file.Files.createDirectories(snapshot.parentFile.toPath())
+                        java.nio.file.Files.copy(source.toPath(), snapshot.toPath())
+                        def mods = new File(gameDirectory, 'mods')
+                        if (!mods.listFiles()?.any { installed ->
+                            installed.isFile() && installed.name.endsWith('.jar') && installed.length() == snapshot.length() &&
+                                java.nio.file.Files.mismatch(installed.toPath(), snapshot.toPath()) == -1L
+                        }) {
+                            throw new GradleException("No byte-identical JAR for watched output " + source + " in " + mods)
+                        }
+                        liveSnapshots[source] = snapshot
+                    }
+                }
+            }
+            HorizonQaRuntime.copyBaseline(new File(reportPath, '../baseline').canonicalFile, watched, liveSnapshots, outputJars)
         }
         task.setClasspath(services.objects.fileCollection().from(isolatedClasspath))
         task.logger.lifecycle('Client classpath snapshot ready: {} project entries in {}', copiedEntries, snapshotRoot)

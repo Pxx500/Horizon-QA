@@ -15,6 +15,8 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties;
 import com.gtnewhorizons.horizonqa.internal.GameTestRunner;
 import com.gtnewhorizons.horizonqa.internal.ReportedRun;
+import com.gtnewhorizons.horizonqa.live.LiveGate;
+import com.gtnewhorizons.horizonqa.live.profile.TickProfiler;
 import com.gtnewhorizons.horizonqa.world.GameTestWorldType;
 
 @Mixin(MinecraftServer.class)
@@ -26,21 +28,27 @@ public abstract class MixinMinecraftServer {
     @Redirect(method = "run", at = @At(value = "INVOKE", target = "Lnet/minecraft/server/MinecraftServer;tick()V"))
     private void gametest$tickAtTurboRate(MinecraftServer server) {
         try {
-            int multiplier = GameTestRunner.tickMultiplier();
+            if (!LiveGate.beforeTick(server)) return;
+            int multiplier = LiveGate.limit(GameTestRunner.tickMultiplier());
             for (int tick = 0; tick < multiplier; tick++) {
-                server.tick();
-                if (GameTestRunner.tickMultiplier() < multiplier) {
+                if (tick > 0 && !LiveGate.beforeTick(server)) break;
+                long startNanos = TickProfiler.beforeServerTick();
+                try {
+                    server.tick();
+                } finally {
+                    TickProfiler.afterServerTick(startNanos);
+                }
+                if (LiveGate.limit(GameTestRunner.tickMultiplier()) < multiplier) {
                     break;
                 }
             }
         } catch (RuntimeException | Error crash) {
-            if (HorizonQAProperties.clientAutomationEnabled()) {
-                try {
-                    ReportedRun.crashed(crash);
-                } catch (RuntimeException | Error reportingError) {
-                    if (reportingError != crash) crash.addSuppressed(reportingError);
-                }
+            try {
+                ReportedRun.crashed(crash);
+            } catch (RuntimeException | Error reportingError) {
+                if (reportingError != crash) crash.addSuppressed(reportingError);
             }
+            if (HorizonQAProperties.isLiveMode()) LiveGate.shutdown("crash", crash.toString());
             throw crash;
         }
     }

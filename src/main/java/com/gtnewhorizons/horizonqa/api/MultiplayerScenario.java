@@ -1,24 +1,28 @@
 package com.gtnewhorizons.horizonqa.api;
 
+import java.util.LinkedHashMap;
 import java.util.Objects;
 import java.util.concurrent.CompletionStage;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 import net.minecraft.entity.player.EntityPlayerMP;
+import net.minecraft.network.Packet;
 
-import com.gtnewhorizons.horizonqa.internal.GameTestSequence;
-import com.gtnewhorizons.horizonqa.internal.GameTestSequence.StepOperation;
+import com.github.bsideup.jabel.Desugar;
 import com.gtnewhorizons.horizonqa.internal.MultiplayerFiles;
+import com.gtnewhorizons.horizonqa.internal.SequenceRunner;
+import com.gtnewhorizons.horizonqa.internal.SequenceRunner.StepOperation;
 
 /** Builds deferred server and client steps for one multiplayer test. */
 public final class MultiplayerScenario {
 
     private static final int DEFAULT_TIMEOUT_TICKS = 100;
     private final MultiplayerTest session;
-    private final GameTestSequence sequence;
+    private final SequenceRunner sequence;
     private boolean finished;
 
-    MultiplayerScenario(MultiplayerTest session, GameTestSequence sequence) {
+    MultiplayerScenario(MultiplayerTest session, SequenceRunner sequence) {
         this.session = session;
         this.sequence = sequence;
     }
@@ -78,6 +82,35 @@ public final class MultiplayerScenario {
         return this;
     }
 
+    /**
+     * One participant's client action. When supplied, expectedPacket must be processed between this action's markers.
+     */
+    @Desugar
+    public record Action(EntityPlayerMP player, String id, String argument, Class<? extends Packet> expectedPacket) {
+
+        /** Schedules input without requiring a specific packet type. */
+        public Action(EntityPlayerMP player, String id, String argument) {
+            this(player, id, argument, null);
+        }
+    }
+
+    /**
+     * Dispatches actions to distinct participants and processes their gameplay packets in one server tick.
+     * Each action must complete after sending its input, without waiting for a server response.
+     * The step fails if any client fails or the packets cannot be drained together within 100 ticks.
+     *
+     * @throws IllegalArgumentException for fewer than two actions, duplicate or unknown players, or invalid action IDs
+     */
+    public MultiplayerScenario sameTick(Action... actions) {
+        if (actions.length < 2) throw new IllegalArgumentException("Expected at least two actions");
+        var participants = new LinkedHashMap<String, Action>();
+        for (Action action : actions) {
+            String name = participant(action.player(), action.id(), action.argument());
+            if (participants.put(name, action) != null) throw new IllegalArgumentException("Duplicate client " + name);
+        }
+        return async("same tick " + participants.keySet(), test -> test.sameTick(participants));
+    }
+
     /** Retries a client assertion without an argument. */
     public MultiplayerScenario await(EntityPlayerMP player, String id) {
         return await(player, id, "");
@@ -125,6 +158,16 @@ public final class MultiplayerScenario {
         return this;
     }
 
+    /** Waits up to 100 server ticks until the condition returns true. */
+    public MultiplayerScenario awaitServer(String label, BooleanSupplier condition) {
+        return awaitServer(label, DEFAULT_TIMEOUT_TICKS, condition);
+    }
+
+    /** Waits until the condition returns true, within the given tick budget. */
+    public MultiplayerScenario awaitServer(String label, int ticks, BooleanSupplier condition) {
+        return awaitServer(label, ticks, SequenceRunner.asAssertion(condition));
+    }
+
     /** Starts custom work on the server thread once and waits up to 100 server ticks for its stage. */
     public MultiplayerScenario async(String label, Function<MultiplayerTest, ? extends CompletionStage<?>> action) {
         return async(label, DEFAULT_TIMEOUT_TICKS, action);
@@ -152,7 +195,7 @@ public final class MultiplayerScenario {
         return this;
     }
 
-    private GameTestSequence steps() {
+    private SequenceRunner steps() {
         if (finished) throw new IllegalStateException("Scenario is already complete");
         return sequence;
     }

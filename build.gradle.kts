@@ -6,9 +6,18 @@ plugins {
     jacoco
 }
 
+val liveAgentJar = project(":live-agent").layout.buildDirectory.file("libs/horizonqa-live-agent.jar")
+
+tasks.test {
+    dependsOn(":live-agent:jar")
+    inputs.file(liveAgentJar)
+    systemProperty("horizonqa.test.agentJar", liveAgentJar.get().asFile.absolutePath)
+}
+
 val hqaTools = tasks.register<Zip>("hqaTools") {
+    dependsOn(":live-agent:jar")
     group = "build"
-    description = "Package the portable client/server supervisor and report verifier"
+    description = "Package the portable client/server supervisor, report verifier, offline structure checker and live agent"
     archiveBaseName.set("horizonqa")
     archiveVersion.set(project.version.toString())
     archiveClassifier.set("tools")
@@ -17,12 +26,14 @@ val hqaTools = tasks.register<Zip>("hqaTools") {
     isReproducibleFileOrder = true
     from("scripts") {
         include("client-tests/build.gradle", "client-tests/settings.gradle", "client-test-isolation.init.gradle")
+        include("live-scratch-tests.init.gradle")
         into("scripts")
     }
     from("tools") {
-        include("verify-client-reports.py", "README.md")
+        include("hqa-live.py", "verify-client-reports.py", "README.md", "__init__.py", "hqa_fixture/*.py")
         into("tools")
     }
+    from(liveAgentJar) { into("agent") }
     from("LICENSE")
 }
 
@@ -45,23 +56,24 @@ tasks.jacocoTestReport {
     }
 }
 
-// Configure Javadoc task to prevent GitHub Actions from failing
+allprojects {
+    tasks.withType<Javadoc>().configureEach {
+        // Validate existing comments without requiring one for every public test or parameter.
+        (options as StandardJavadocDocletOptions).addBooleanOption("Xdoclint:all,-missing", true)
+    }
+}
+
 tasks.withType<Javadoc>().configureEach {
     val javadocOptions = options as StandardJavadocDocletOptions
     // Resolve dependencies from bytecode even when their API JARs also contain Java sources
     javadocOptions.addStringOption("sourcepath", sourceSets.main.get().allJava.srcDirs.joinToString(File.pathSeparator) { it.absolutePath })
 
-    // Prevent the build from failing due to missing/incomplete Javadocs
-    javadocOptions.addStringOption("Xdoclint:none", "-quiet")
-
-    // Ensure special characters display correctly in MkDocs
     javadocOptions.encoding = "UTF-8"
     javadocOptions.charSet = "UTF-8"
 
     javadocOptions.windowTitle = "Horizon-QA v${project.version} API Documentation"
     javadocOptions.docTitle = "<h1>Horizon-QA Testing Framework - v${project.version}</h1>"
 
-    // Clean up CI logs
     javadocOptions.quiet()
 }
 

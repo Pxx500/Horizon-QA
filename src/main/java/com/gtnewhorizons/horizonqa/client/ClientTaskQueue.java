@@ -25,21 +25,23 @@ public final class ClientTaskQueue {
         return submitWhenReady(phase, () -> true, action);
     }
 
-    public synchronized <T> CompletableFuture<T> submitWhenReady(Phase phase, BooleanSupplier ready,
-        Callable<T> action) {
+    public <T> CompletableFuture<T> submitWhenReady(Phase phase, BooleanSupplier ready, Callable<T> action) {
         return submitAsync(phase, ready, () -> CompletableFuture.completedFuture(action.call()));
     }
 
-    /** Keep subsequent actions queued until the host has consumed the entire gesture, including release */
+    /** Keeps subsequent actions queued until the host has consumed the entire gesture, including release. */
     public <T> CompletableFuture<T> submitAsync(Phase phase, BooleanSupplier ready,
         Callable<CompletableFuture<T>> action) {
         return submitAsync(phase, ready, action, () -> {});
     }
 
-    /** Cancellation during positioning runs cleanup on the client thread before dispatching more work */
+    /**
+     * While the queue is open, cancellation before the action starts runs cleanup on the client thread before the next
+     * task. An action that has started completes its own work first.
+     */
     public synchronized <T> CompletableFuture<T> submitAsync(Phase phase, BooleanSupplier ready,
-        Callable<CompletableFuture<T>> action, Runnable cancelPositioning) {
-        Task<T> task = new Task<>(phase, ready, action, cancelPositioning);
+        Callable<CompletableFuture<T>> action, Runnable onCancel) {
+        Task<T> task = new Task<>(phase, ready, action, onCancel);
         if (closed) task.reject();
         else pending.add(task);
         return task.result;
@@ -74,11 +76,11 @@ public final class ClientTaskQueue {
         final Phase phase;
         final BooleanSupplier ready;
         final Callable<CompletableFuture<T>> action;
-        final Runnable cancelPositioning;
+        final Runnable onCancel;
         final CompletableFuture<T> result = new CompletableFuture<>();
 
-        Task(Phase phase, BooleanSupplier ready, Callable<CompletableFuture<T>> action, Runnable cancelPositioning) {
-            this.cancelPositioning = cancelPositioning;
+        Task(Phase phase, BooleanSupplier ready, Callable<CompletableFuture<T>> action, Runnable onCancel) {
+            this.onCancel = onCancel;
             this.phase = phase;
             this.ready = ready;
             this.action = action;
@@ -91,21 +93,26 @@ public final class ClientTaskQueue {
         boolean execute() {
             try {
                 if (!result.isCancelled() && !ready.getAsBoolean()) return false;
-                if (result.isCancelled()) {
-                    cancelPositioning.run();
+                if (!result.isCancelled()) {
+                    start();
                     return true;
                 }
-                CompletableFuture<T> completion = action.call();
-                inFlight = completion;
-                completion.whenComplete((value, error) -> {
-                    if (error == null) result.complete(value);
-                    else result.completeExceptionally(error);
-                });
             } catch (Throwable error) {
                 result.completeExceptionally(error);
                 FatalErrors.rethrow(error);
+                return true;
             }
+            onCancel.run();
             return true;
+        }
+
+        private void start() throws Exception {
+            CompletableFuture<T> completion = action.call();
+            inFlight = completion;
+            completion.whenComplete((value, error) -> {
+                if (error == null) result.complete(value);
+                else result.completeExceptionally(error);
+            });
         }
     }
 }

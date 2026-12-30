@@ -2,11 +2,16 @@ package com.gtnewhorizons.horizonqa.examples.tests;
 
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.init.Items;
+import net.minecraft.inventory.IInventory;
 import net.minecraft.item.ItemStack;
+import net.minecraft.nbt.NBTTagList;
+import net.minecraft.network.play.client.C0EPacketClickWindow;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.tileentity.TileEntityChest;
 
 import com.gtnewhorizons.horizonqa.api.GameTestHelper;
 import com.gtnewhorizons.horizonqa.api.MultiplayerScenario;
+import com.gtnewhorizons.horizonqa.api.MultiplayerScenario.Action;
 import com.gtnewhorizons.horizonqa.api.MultiplayerTest;
 import com.gtnewhorizons.horizonqa.api.TestPos;
 import com.gtnewhorizons.horizonqa.api.annotation.GameTest;
@@ -21,6 +26,8 @@ public final class MultiplayerChestTests {
     static final String OPEN_CHEST = "horizonqaexamples:openChest";
     static final String SEES_EMPTY_CHEST = "horizonqaexamples:emptyChest";
     static final String DEPOSIT_APPLE = "horizonqaexamples:depositApple";
+    static final String TAKE_APPLE = "horizonqaexamples:takeApple";
+    static final String CHECK_TAKE = "horizonqaexamples:checkTake";
     static final String SEES_APPLE = "horizonqaexamples:seeApple";
 
     // A heavily modded client may spend several seconds per frame initializing mods after joining
@@ -39,6 +46,60 @@ public final class MultiplayerChestTests {
         MultiplayerScenario scenario = MultiplayerTest.scenario(helper);
         depositApple(helper, scenario);
         scenario.succeed();
+    }
+
+    /** Both clients shift-click the last apple before either can observe the other's click. */
+    @GameTest(template = "multiplayer_chest", timeoutTicks = 1200)
+    public static void takeLastApple(GameTestHelper helper) {
+        helper.assumeTrue(MultiplayerTest.isEnabled(), "Requires the multiplayer launcher");
+        MultiplayerScenario scenario = MultiplayerTest.scenario(helper);
+        EntityPlayerMP alice = scenario.client(0);
+        EntityPlayerMP bob = scenario.client(1);
+        TileEntityChest chest = helper.assertTileEntityPresent(TileEntityChest.class, "chest");
+        TestPos pos = helper.absolute("chest");
+        String argument = pos.x() + "," + pos.y() + "," + pos.z();
+        chest.setInventorySlotContents(0, new ItemStack(Items.apple));
+        for (EntityPlayerMP player : new EntityPlayerMP[] { alice, bob }) {
+            restorePositionAfterTest(helper, player);
+            NBTTagList inventory = (NBTTagList) player.inventory.writeToNBT(new NBTTagList())
+                .copy();
+            helper.afterTest(() -> {
+                player.inventory.readFromNBT(inventory);
+                player.sendContainerToPlayer(player.inventoryContainer);
+            });
+            player.inventory.clearInventory(null, -1);
+            position(player, pos, player == alice ? 1 : -1);
+            scenario.await(player, CHEST_IN_REACH, argument, ARRIVAL_TICKS)
+                .act(player, OPEN_CHEST, argument)
+                .await(player, SEES_APPLE);
+        }
+        scenario
+            .sameTick(
+                new Action(alice, TAKE_APPLE, "", C0EPacketClickWindow.class),
+                new Action(bob, TAKE_APPLE, "", C0EPacketClickWindow.class))
+            .server("exactly one player received the apple", () -> {
+                int remaining = apples(chest);
+                int first = apples(alice.inventory);
+                int second = apples(bob.inventory);
+                if (remaining != 0 || remaining + first + second != 1)
+                    helper.fail("Apple counts: chest=" + remaining + ", Alice=" + first + ", Bob=" + second);
+            });
+        for (EntityPlayerMP player : new EntityPlayerMP[] { alice, bob }) {
+            String name = player.getCommandSenderName();
+            scenario.awaitAsync(
+                "verify " + name + " inventory and chest",
+                test -> test.action(name, CHECK_TAKE, Integer.toString(apples(player.inventory))));
+        }
+        scenario.succeed();
+    }
+
+    static int apples(IInventory inventory) {
+        int count = 0;
+        for (int slot = 0; slot < inventory.getSizeInventory(); slot++) {
+            ItemStack stack = inventory.getStackInSlot(slot);
+            if (stack != null && stack.getItem() == Items.apple) count += stack.stackSize;
+        }
+        return count;
     }
 
     static void depositApple(GameTestHelper helper, MultiplayerScenario scenario) {

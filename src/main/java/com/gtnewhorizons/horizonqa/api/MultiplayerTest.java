@@ -1,19 +1,23 @@
 package com.gtnewhorizons.horizonqa.api;
 
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletionStage;
 
 import net.minecraft.entity.player.EntityPlayerMP;
 
 import com.gtnewhorizons.horizonqa.internal.MultiplayerFiles;
 import com.gtnewhorizons.horizonqa.internal.MultiplayerRun;
+import com.gtnewhorizons.horizonqa.internal.SequenceRunner;
 
 /** Controls the real players of a supervised multiplayer test. */
 public final class MultiplayerTest {
 
     private final MultiplayerRun run;
+    private final SequenceRunner sequence;
 
-    private MultiplayerTest(MultiplayerRun run) {
+    private MultiplayerTest(MultiplayerRun run, SequenceRunner sequence) {
+        this.sequence = sequence;
         this.run = run;
     }
 
@@ -25,9 +29,9 @@ public final class MultiplayerTest {
     /** Starts the test's only sequence and registers client cleanup, including rejoining offline guests. */
     public static MultiplayerScenario scenario(GameTestHelper helper) {
         MultiplayerRun run = MultiplayerRun.current();
-        var sequence = helper.startSequence();
+        var sequence = (SequenceRunner) helper.startSequence();
         helper.afterTestAsync(500, () -> run.finishCase(helper));
-        return new MultiplayerScenario(new MultiplayerTest(run), sequence);
+        return new MultiplayerScenario(new MultiplayerTest(run, sequence), sequence);
     }
 
     /** Returns the launcher-supplied player names in launch order. */
@@ -43,18 +47,23 @@ public final class MultiplayerTest {
     /**
      * Dispatches a named action from the server thread. Return its stage from an async or awaitAsync callback.
      * Each client accepts one action at a time. Actions receive a scenario-defined string argument.
+     * Unread actions are withdrawn when the sequence ends, before asynchronous cleanup starts.
      */
     public CompletionStage<Void> action(String player, String action, String argument) {
-        return run.action(player, action, argument);
+        return run.action(sequence, player, action, argument);
+    }
+
+    CompletionStage<Void> sameTick(Map<String, MultiplayerScenario.Action> actions) {
+        return run.sameTick(sequence, actions);
     }
 
     /** Leaves the world without exiting the client. Completes after server logout. */
     public CompletionStage<Void> disconnect(String player) {
-        return run.disconnect(player);
+        return run.disconnect(sequence, player);
     }
 
     /** Rejoins with the same client. Completes after server login and a new rendered world frame. */
     public CompletionStage<Void> reconnect(String player) {
-        return run.reconnect(player);
+        return run.reconnect(sequence, player);
     }
 }

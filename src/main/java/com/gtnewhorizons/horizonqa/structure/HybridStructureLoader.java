@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 import net.minecraft.nbt.CompressedStreamTools;
 import net.minecraft.nbt.NBTTagCompound;
@@ -43,7 +44,13 @@ public final class HybridStructureLoader {
      * @throws IOException if the template is missing, malformed, unsupported, or unsafe to load
      */
     public static HybridStructureTemplate load(String templateName) throws IOException {
-        return load(templateName, false);
+        return load(templateName, null);
+    }
+
+    /** Loads a strict test fixture, selecting one resource source for the JSON and all its sidecars. */
+    public static HybridStructureTemplate load(String templateName, OverlayResourceLoader resourceLoader)
+        throws IOException {
+        return load(templateName, false, resourceLoader);
     }
 
     /**
@@ -61,22 +68,28 @@ public final class HybridStructureLoader {
     }
 
     static HybridStructureTemplate load(String templateName, boolean trustLegacyNumericIds) throws IOException {
+        return load(templateName, trustLegacyNumericIds, null);
+    }
+
+    private static Function<String, InputStream> resourcesFor(String jsonPath, OverlayResourceLoader overlay) {
+        if (overlay != null && overlay.hasOverlayResource(jsonPath)) {
+            return overlay::openOverlayResource;
+        }
+        return path -> HybridStructureLoader.class.getResourceAsStream("/" + path);
+    }
+
+    private static HybridStructureTemplate load(String templateName, boolean trustLegacyNumericIds,
+        OverlayResourceLoader resourceLoader) throws IOException {
         String[] parts = templateName.split(":", 2);
         if (parts.length != 2) {
             throw new TemplateException("Invalid template name (expected 'namespace:path'): " + templateName);
         }
-        String namespace = parts[0];
-        String path = parts[1];
-
-        String jsonResource = "/assets/" + namespace + "/horizonqastructures/" + path + ".json";
-        String snbtResource = "/assets/" + namespace + "/horizonqastructures/" + path + ".snbt";
-        String combinedNbtResource = "/assets/" + namespace + "/horizonqastructures/" + path + ".nbt";
-        String tileNbtResource = "/assets/" + namespace + "/horizonqastructures/" + path + "_tiles.nbt";
-        String entityNbtResource = "/assets/" + namespace + "/horizonqastructures/" + path + "_entities.nbt";
-
-        InputStream jsonStream = HybridStructureLoader.class.getResourceAsStream(jsonResource);
+        String stem = "assets/" + parts[0] + "/horizonqastructures/" + parts[1];
+        String jsonResource = stem + ".json";
+        Function<String, InputStream> resources = resourcesFor(jsonResource, resourceLoader);
+        InputStream jsonStream = resources.apply(jsonResource);
         if (jsonStream == null) {
-            throw new TemplateException("Structure template resource not found: " + jsonResource);
+            throw new TemplateException("Structure template resource not found: /" + jsonResource);
         }
 
         int sizeX, sizeY, sizeZ;
@@ -97,12 +110,9 @@ public final class HybridStructureLoader {
             if (sizeArr.size() != 3) {
                 throw malformed(templateName, "'size' must contain exactly three numbers");
             }
-            sizeX = sizeArr.get(0)
-                .getAsInt();
-            sizeY = sizeArr.get(1)
-                .getAsInt();
-            sizeZ = sizeArr.get(2)
-                .getAsInt();
+            sizeX = StructureAnnotations.requiredInteger(sizeArr.get(0), templateName, "size X");
+            sizeY = StructureAnnotations.requiredInteger(sizeArr.get(1), templateName, "size Y");
+            sizeZ = StructureAnnotations.requiredInteger(sizeArr.get(2), templateName, "size Z");
             if (sizeX <= 0 || sizeY <= 0 || sizeZ <= 0) {
                 throw malformed(templateName, "'size' values must all be positive");
             }
@@ -120,8 +130,7 @@ public final class HybridStructureLoader {
             int paletteIdx = 1;
             for (Map.Entry<String, JsonElement> entry : paletteObj.entrySet()) {
                 String keyStr = entry.getKey();
-                if (keyStr.isEmpty()) continue;
-                char key = getKey(templateName, keyStr, keyToIndex);
+                char key = getKey(templateName, keyStr);
 
                 JsonElement paletteValue = entry.getValue();
                 if (paletteValue == null || !paletteValue.isJsonObject()) {
@@ -131,10 +140,18 @@ public final class HybridStructureLoader {
                 }
                 JsonObject val = paletteValue.getAsJsonObject();
                 String name = requiredString(val, "name", templateName, "palette key '" + keyStr + "'");
-                int meta = val.has("meta") ? val.get("meta")
-                    .getAsInt() : 0;
-                String label = val.has("label") ? val.get("label")
-                    .getAsString() : null;
+                int meta = val.has("meta")
+                    ? StructureAnnotations
+                        .requiredInteger(val.get("meta"), templateName, "palette key '" + keyStr + "' meta")
+                    : 0;
+                String label = null;
+                if (val.has("label")) {
+                    if (!isString(val.get("label"))) {
+                        throw malformed(templateName, "palette key '" + keyStr + "' label must be a string");
+                    }
+                    label = val.get("label")
+                        .getAsString();
+                }
                 if (SchemeBlockNames.isSchemeName(name)) {
                     if (val.has("meta")) {
                         throw malformed(
@@ -192,7 +209,7 @@ public final class HybridStructureLoader {
                 }
                 for (int z = 0; z < sizeZ; z++) {
                     JsonElement rowElement = layer.get(z);
-                    if (rowElement == null || !rowElement.isJsonPrimitive()) {
+                    if (!isString(rowElement)) {
                         throw malformed(templateName, "layer y=" + y + " row z=" + z + " must be a string");
                     }
                     String row = rowElement.getAsString();
@@ -234,12 +251,7 @@ public final class HybridStructureLoader {
             throw new TemplateException("Malformed template '" + templateName + "': " + errorMessage(e), e);
         }
 
-        StructureNbt.StructureData structureData = readStructureData(
-            templateName,
-            snbtResource,
-            combinedNbtResource,
-            tileNbtResource,
-            entityNbtResource);
+        StructureNbt.StructureData structureData = readStructureData(templateName, stem, resources);
         NBTTagCompound tileData = PortableItemStackNbt
             .decodeForRuntime(structureData.tileData(), formatVersion, trustLegacyNumericIds, templateName, "$.tiles");
         NBTTagCompound entityData = PortableItemStackNbt
@@ -266,25 +278,40 @@ public final class HybridStructureLoader {
             annotations);
     }
 
-    private static StructureNbt.StructureData readStructureData(String templateName, String snbtResource,
-        String combinedNbtResource, String tileNbtResource, String entityNbtResource) throws TemplateException {
-        NBTTagCompound snbtData = readOptionalSnbt(templateName, snbtResource);
+    private static StructureNbt.StructureData readStructureData(String templateName, String stem,
+        Function<String, InputStream> resources) throws TemplateException {
+        String snbtResource = stem + ".snbt";
+        NBTTagCompound snbtData = readOptionalSnbt(templateName, snbtResource, resources);
         if (snbtData != null) {
             return StructureNbt.splitCombined(snbtData, templateName, snbtResource);
         }
 
-        NBTTagCompound combinedNbt = readOptionalCompressedNbt(templateName, combinedNbtResource, "structure data");
+        String combinedNbtResource = stem + ".nbt";
+        NBTTagCompound combinedNbt = readOptionalCompressedNbt(
+            templateName,
+            combinedNbtResource,
+            "structure data",
+            resources);
         if (combinedNbt != null) {
             return StructureNbt.splitCombined(combinedNbt, templateName, combinedNbtResource);
         }
 
-        NBTTagCompound tileData = readOptionalCompressedNbt(templateName, tileNbtResource, "legacy tile entity data");
-        NBTTagCompound entityData = readOptionalCompressedNbt(templateName, entityNbtResource, "legacy entity data");
+        NBTTagCompound tileData = readOptionalCompressedNbt(
+            templateName,
+            stem + "_tiles.nbt",
+            "legacy tile entity data",
+            resources);
+        NBTTagCompound entityData = readOptionalCompressedNbt(
+            templateName,
+            stem + "_entities.nbt",
+            "legacy entity data",
+            resources);
         return new StructureNbt.StructureData(tileData, entityData);
     }
 
-    private static NBTTagCompound readOptionalSnbt(String templateName, String resource) throws TemplateException {
-        InputStream snbtStream = HybridStructureLoader.class.getResourceAsStream(resource);
+    private static NBTTagCompound readOptionalSnbt(String templateName, String resource,
+        Function<String, InputStream> resources) throws TemplateException {
+        InputStream snbtStream = resources.apply(resource);
         if (snbtStream == null) {
             return null;
         }
@@ -301,9 +328,9 @@ public final class HybridStructureLoader {
         }
     }
 
-    private static NBTTagCompound readOptionalCompressedNbt(String templateName, String resource, String description)
-        throws TemplateException {
-        InputStream nbtStream = HybridStructureLoader.class.getResourceAsStream(resource);
+    private static NBTTagCompound readOptionalCompressedNbt(String templateName, String resource, String description,
+        Function<String, InputStream> resources) throws TemplateException {
+        InputStream nbtStream = resources.apply(resource);
         if (nbtStream != null) {
             try {
                 return CompressedStreamTools.readCompressed(nbtStream);
@@ -338,10 +365,11 @@ public final class HybridStructureLoader {
         return builder.toString();
     }
 
-    private static char getKey(String templateName, String keyStr, Map<Character, Integer> keyToIndex)
-        throws TemplateException {
-        char key = keyStr.charAt(0);
-
+    private static char getKey(String templateName, String keyStr) throws TemplateException {
+        char key = keyStr.length() == 1 ? keyStr.charAt(0) : 0;
+        if (Character.isISOControl(key) || Character.isSurrogate(key)) {
+            throw malformed(templateName, "palette key '" + keyStr + "' must be a single printable character");
+        }
         if (key == HybridStructureTemplate.AIR_KEY) {
             throw new TemplateException(
                 "Template '" + templateName
@@ -349,10 +377,13 @@ public final class HybridStructureLoader {
                     + HybridStructureTemplate.AIR_KEY
                     + "'");
         }
-        if (keyToIndex.containsKey(key)) {
-            throw new TemplateException("Template '" + templateName + "' has duplicate palette key '" + key + "'");
-        }
         return key;
+    }
+
+    private static boolean isString(JsonElement element) {
+        return element != null && element.isJsonPrimitive()
+            && element.getAsJsonPrimitive()
+                .isString();
     }
 
     private static int readFormatVersion(JsonObject root, String templateName) throws TemplateException {
@@ -406,11 +437,12 @@ public final class HybridStructureLoader {
     private static String requiredString(JsonObject root, String name, String templateName, String context)
         throws TemplateException {
         JsonElement element = root.get(name);
-        if (element == null || !element.isJsonPrimitive()) {
+        if (!isString(element)) {
             throw malformed(templateName, context + " is missing string field '" + name + "'");
         }
         String value = element.getAsString();
-        if (value == null || value.isEmpty()) {
+        if (value.trim()
+            .isEmpty()) {
             throw malformed(templateName, context + " has empty string field '" + name + "'");
         }
         return value;

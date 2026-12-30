@@ -1,6 +1,5 @@
 package com.gtnewhorizons.horizonqa.internal;
 
-import java.io.File;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.lang.reflect.InvocationTargetException;
@@ -16,6 +15,8 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import net.minecraft.server.MinecraftServer;
@@ -51,13 +52,19 @@ public final class ReportedRun {
 
     private final List<Batch> batches;
     private final ElapsedTimer elapsed = new ElapsedTimer(Ticker.systemTicker());
-    private int totalTests;
+    private final int totalTests;
     private long lastProgressNanos;
     private IssueResult abortIssue;
     private final AtomicReference<AbortRequest> abortRequest = new AtomicReference<>();
     private final List<GameTestDefinition> runnableTests;
-    private final GameTestRunner runner;
+    private final GameTestRunner runner = new GameTestRunner();
     private final FixturePreparation fixturePreparation;
+    private final List<TestCell> reservedCells = new ArrayList<>();
+    private WorldServer reservedWorld;
+    private final BiConsumer<WorldServer, List<TestCell>> sweep;
+    private final Runnable releaseTickets;
+    private final RunOptions options;
+    private final LiveCompletion onComplete;
     private final Supplier<List<IssueResult>> configurationIssues;
     private final List<ResultEntry> resultEntries = new ArrayList<>();
     private final List<IssueResult> issues = new ArrayList<>();
@@ -65,11 +72,8 @@ public final class ReportedRun {
     private boolean afterHooksOwed;
     private boolean finishing;
     private boolean finished;
-    private File junitReportFile = new File("TEST-horizonqa.xml");
-    private File statusReportFile = new File("horizonqa-result.json");
-    private String mode = "";
+    private String selectionMode;
     private boolean reportOutputsReady;
-    private boolean exitWhenComplete;
 
     public ReportedRun(GameTestCatalog catalog, List<GameTestDefinition> tests, List<IssueResult> issues) {
         this(catalog, tests, issues, Collections::emptyList);
@@ -77,8 +81,39 @@ public final class ReportedRun {
 
     public ReportedRun(GameTestCatalog catalog, List<GameTestDefinition> tests, List<IssueResult> issues,
         Supplier<List<IssueResult>> configurationIssues) {
-        runner = new GameTestRunner();
-        fixturePreparation = new FixturePreparation();
+        this(
+            catalog,
+            tests,
+            issues,
+            configurationIssues,
+            RunOptions.fromProperties(),
+            (LiveCompletion) null,
+            GridSweeper::clearCells,
+            () -> HorizonQAMod.CHUNK_LOADER.releaseAll());
+    }
+
+    ReportedRun(GameTestCatalog catalog, List<GameTestDefinition> tests, List<IssueResult> issues,
+        Supplier<List<IssueResult>> configurationIssues, RunOptions options, Consumer<RunResult> onComplete,
+        BiConsumer<WorldServer, List<TestCell>> sweep, Runnable releaseTickets) {
+        this(
+            catalog,
+            tests,
+            issues,
+            configurationIssues,
+            options,
+            onComplete == null ? null : (result, swept, held) -> onComplete.accept(result),
+            sweep,
+            releaseTickets);
+    }
+
+    private ReportedRun(GameTestCatalog catalog, List<GameTestDefinition> tests, List<IssueResult> issues,
+        Supplier<List<IssueResult>> configurationIssues, RunOptions options, LiveCompletion onComplete,
+        BiConsumer<WorldServer, List<TestCell>> sweep, Runnable releaseTickets) {
+        this.sweep = sweep;
+        this.releaseTickets = releaseTickets;
+        this.options = Objects.requireNonNull(options, "options");
+        this.fixturePreparation = new FixturePreparation(options.resourceLoader());
+        this.onComplete = onComplete;
         totalTests = tests.size();
         this.configurationIssues = Objects.requireNonNull(configurationIssues, "configurationIssues");
         runnableTests = new ArrayList<>();
@@ -97,20 +132,63 @@ public final class ReportedRun {
         }
     }
 
-    private ReportedRun(Supplier<List<IssueResult>> configurationIssues) {
-        runner = new GameTestRunner();
-        fixturePreparation = new FixturePreparation();
-        this.configurationIssues = Objects.requireNonNull(configurationIssues, "configurationIssues");
-        runnableTests = Collections.emptyList();
-        batches = Collections.emptyList();
+    @FunctionalInterface
+    public interface LiveCompletion {
+
+        void complete(RunResult result, List<TestCell> swept, List<TestCell> held);
+    }
+
+    /** Transfers only coordinates to the live session after releasing runner ownership. */
+    public static ReportedRun live(GameTestCatalog catalog, List<GameTestDefinition> tests, RunOptions options,
+        BiConsumer<WorldServer, List<TestCell>> sweep, LiveCompletion completion) {
+        return new ReportedRun(
+            catalog,
+            tests,
+            Collections.emptyList(),
+            Collections::emptyList,
+            options,
+            completion,
+            sweep,
+            () -> HorizonQAMod.CHUNK_LOADER.releaseAll());
+    }
+
+    /** Server-thread view of the current run's reserved fixtures. */
+    public static List<TestCell> activeCells() {
+        ReportedRun run = current();
+        return run == null ? Collections.emptyList() : Collections.unmodifiableList(run.reservedCells);
+    }
+
+    public static GameTestInstance activeInstance(String testId) {
+        ReportedRun run = current();
+        if (run != null) {
+            for (ResultEntry entry : run.resultEntries) {
+                if (entry.instance != null && entry.testId()
+                    .equals(testId)) return entry.instance;
+            }
+        }
+        return null;
     }
 
     public static ReportedRun configurationFailure(Supplier<List<IssueResult>> configurationIssues) {
-        return new ReportedRun(configurationIssues);
+        return new ReportedRun(
+            GameTestCatalog.empty(),
+            Collections.emptyList(),
+            Collections.emptyList(),
+            configurationIssues);
     }
 
     public StartStatus start() {
+        return start(HorizonQAProperties.selectionMode());
+    }
+
+    /** Command-selected batches ignore automatic JVM selectors, including on a server left up after CI. */
+    public StartStatus startCommand() {
+        return start("manual");
+    }
+
+    private StartStatus start(String selectionMode) {
         boolean acquired = runner.tryStart(GameTestRunner.Kind.BATCH, () -> {
+            this.selectionMode = selectionMode;
             setCurrent(this);
             try {
                 startClaimed();
@@ -140,10 +218,16 @@ public final class ReportedRun {
         return true;
     }
 
-    /** Records an integrated-server crash before its tick loop and lifecycle callbacks stop */
+    /**
+     * Records a server crash before its tick loop and lifecycle callbacks stop. A dedicated server still has to save
+     * its crash report, so it exits later
+     */
     public static void crashed(Throwable cause) {
         ReportedRun run = current();
-        if (run != null) run.stopAndFinish("Integrated server crashed before reported run completion", cause, true);
+        if (run != null) run.stopAndFinish(
+            "Server crashed before reported run completion",
+            cause,
+            HorizonQAProperties.clientAutomationEnabled());
     }
 
     /** Publishes a cancellation request from another thread without touching tests or report files */
@@ -180,6 +264,7 @@ public final class ReportedRun {
 
     private void startClaimed() {
         elapsed.start();
+        if (options.artifactsRoot() != null) RunScope.setArtifactsRoot(options.artifactsRoot());
         List<IssueResult> blockingIssues = Objects
             .requireNonNull(configurationIssues.get(), "configurationIssues.get()");
         if (!blockingIssues.isEmpty()) {
@@ -187,27 +272,20 @@ public final class ReportedRun {
             issues.addAll(blockingIssues);
         }
 
-        mode = HorizonQAProperties.modeName();
-        junitReportFile = HorizonQAProperties.junitReportFile();
-        statusReportFile = HorizonQAProperties.statusReportFile();
-        exitWhenComplete = HorizonQAProperties.stopServerAfterRun() || HorizonQAProperties.hasModeError()
-            || (HorizonQAProperties.clientTestsEnabled() && MinecraftServer.getServer()
-                .isDedicatedServer());
-
-        List<IssueResult> pathIssues = ReportPathPreflight.check(junitReportFile, statusReportFile);
+        List<IssueResult> pathIssues = ReportPathPreflight.check(options.junitFile(), options.statusFile());
         if (!pathIssues.isEmpty()) {
             LOG.error("Report path preflight failed; reported run was not launched.");
             for (IssueResult issue : pathIssues) {
                 LOG.error("Infrastructure issue [{}] {}: {}", issue.id(), issue.name(), issue.message());
             }
             issues.addAll(pathIssues);
-            finish(false, exitWhenComplete);
+            finish(false, options.exitWhenComplete());
             return;
         }
         reportOutputsReady = true;
 
         if (!blockingIssues.isEmpty() || batches.isEmpty()) {
-            finish(true, exitWhenComplete);
+            finish(true, options.exitWhenComplete());
             return;
         }
 
@@ -263,13 +341,14 @@ public final class ReportedRun {
                 resultEntries.add(ResultEntry.result(skippedCase));
             }
             invokeOwedAfterHooks();
-            finish(true, exitWhenComplete);
+            finish(true, options.exitWhenComplete());
             return;
         }
 
         List<FixturePreparation.Plan> plans;
         try {
-            plans = fixturePreparation.reserve(world, batch.tests);
+            reservedWorld = world;
+            plans = fixturePreparation.reserve(world, batch.tests, reservedCells::add);
         } catch (GameTestInfrastructureException e) {
             IssueResult issue = fixturePreparationIssue(batch.name, batch.tests.size(), e);
             issues.add(issue);
@@ -285,7 +364,7 @@ public final class ReportedRun {
 
     private void runCases(int idx, WorldServer world, List<FixturePreparation.Plan> plans, int index) {
         boolean client = HorizonQAProperties.clientTestsEnabled() || MultiplayerFiles.server();
-        // A previous scenario can remove all living mobs at teardown. Place the next fixture only afterwards
+        // Client teardown removes living mobs, so place the next fixture only afterwards
         while (index < plans.size()) {
             int next = client ? index + 1 : plans.size();
             List<GameTestInstance> instances = prepare(world, plans.subList(index, next));
@@ -330,6 +409,7 @@ public final class ReportedRun {
                 continue;
             }
             GameTestInstance inst = result.instance();
+            inst.observeFailure(options, result.cell());
             batchInstances.add(inst);
         }
 
@@ -341,7 +421,7 @@ public final class ReportedRun {
         if (next < batches.size()) {
             runSafely(() -> runBatch(next));
         } else {
-            finish(true, exitWhenComplete);
+            finish(true, options.exitWhenComplete());
         }
     }
 
@@ -383,7 +463,7 @@ public final class ReportedRun {
         if (finishing || finished) return;
         invokeOwedAfterHooks();
         addUnstartedCases(abortIssue);
-        finish(reportOutputsReady, allowExit && exitWhenComplete);
+        finish(reportOutputsReady, allowExit && options.exitWhenComplete());
     }
 
     private void cleanupAfterFatal(String message, Error cause) {
@@ -394,10 +474,18 @@ public final class ReportedRun {
             invokeOwedAfterHooks();
         } catch (Throwable ignored) {}
         try {
+            if (abortIssue == null) {
+                abortIssue = executionAbortedIssue(message, cause);
+                issues.add(abortIssue);
+            }
+            finishAbort(false);
+        } catch (Throwable ignored) {}
+        try {
             HorizonQAMod.CHUNK_LOADER.releaseAll();
         } catch (Throwable ignored) {}
         finishing = false;
         finished = true;
+        RunScope.clearArtifactsRoot(options.artifactsRoot());
         clearCurrent(this);
     }
 
@@ -426,16 +514,21 @@ public final class ReportedRun {
     private void finish(boolean writeFiles, boolean exit) {
         if (finishing || finished) return;
         finishing = true;
+        RunResult result = null;
+        List<TestCell> held = Collections.emptyList();
+        List<TestCell> swept = Collections.emptyList();
         try {
             invokeOwedAfterHooks();
-            releaseChunks();
-
             elapsed.finish(abortIssue != null);
-            RunResult result = RunResult.completedCases(mode, collectCaseResults(), issues, junitReportFile.getPath())
-                .withElapsed(elapsed.snapshot());
-            result = writeFiles ? RunReportWriter.write(result, junitReportFile, statusReportFile, LOG)
-                : RunReportWriter.writeConsole(result, LOG);
-            publish(result);
+            List<CaseResult> cases = collectCaseResults();
+            if (options.sweepAfterRun()) {
+                held = sweepAndRelease(reservedCells, cases);
+                swept = Collections.unmodifiableList(new ArrayList<>(reservedCells));
+            } else {
+                releaseChunks();
+            }
+            result = writeReports(writeFiles, cases);
+            if (options.publishLastResult()) publish(result);
             finished = true;
 
             if (exit) {
@@ -448,9 +541,55 @@ public final class ReportedRun {
                 HorizonQAMod.proxy.finishRun(result);
             }
         } finally {
+            reservedCells.clear();
+            reservedWorld = null;
             finishing = false;
+            RunScope.clearArtifactsRoot(options.artifactsRoot());
             clearCurrent(this);
         }
+        if (onComplete != null) {
+            runner.releaseIfIdle();
+            onComplete.complete(result, swept, held);
+        }
+    }
+
+    private RunResult writeReports(boolean writeFiles, List<CaseResult> cases) {
+        RunResult result = new RunResult(
+            options.reportConfig()
+                .mode(),
+            cases,
+            issues,
+            options.junitFile()
+                .getPath(),
+            elapsed.snapshot(),
+            selectionMode);
+        return writeFiles
+            ? RunReportWriter.write(result, options.junitFile(), options.statusFile(), options.reportConfig(), LOG)
+            : RunReportWriter.writeConsole(result, LOG);
+    }
+
+    List<TestCell> sweepAndRelease(List<TestCell> cells, List<CaseResult> cases) {
+        List<TestCell> held = new ArrayList<>();
+        if (options.keepOnFailure()) {
+            Set<String> failed = new LinkedHashSet<>();
+            for (CaseResult test : cases) {
+                if (test.failed() || test.timedOut() || test.error()) failed.add(test.id());
+            }
+            for (TestCell cell : cells) {
+                if (failed.contains(cell.testId())) held.add(cell);
+            }
+            cells.removeIf(cell -> failed.contains(cell.testId()));
+        }
+        try {
+            sweep.accept(reservedWorld, cells);
+        } catch (RuntimeException | Error failure) {
+            FatalErrors.rethrow(failure);
+            LOG.error("Test cell sweep failed", failure);
+            issues.add(cleanupIssue("Test cell sweep failed: " + errorMessage(failure), failure));
+        } finally {
+            if (held.isEmpty()) releaseChunks();
+        }
+        return Collections.unmodifiableList(held);
     }
 
     private List<CaseResult> collectCaseResults() {
@@ -468,22 +607,12 @@ public final class ReportedRun {
         for (Method m : orderedMethods) {
             try {
                 m.invoke(null);
-            } catch (InvocationTargetException e) {
-                Throwable cause = e.getCause() != null ? e.getCause() : e;
+            } catch (InvocationTargetException | IllegalAccessException | IllegalArgumentException | LinkageError e) {
+                Throwable cause = e instanceof InvocationTargetException && e.getCause() != null ? e.getCause() : e;
                 FatalErrors.rethrow(cause);
-                IssueResult issue = hookIssue(phase, batch, m, cause, affectedTests);
+                failures.add(hookIssue(phase, batch, m, cause, affectedTests));
                 logHookIssue(phase, batch, m, cause);
-                failures.add(issue);
-                if (stopOnFailure) {
-                    return failures;
-                }
-            } catch (IllegalAccessException | IllegalArgumentException e) {
-                IssueResult issue = hookIssue(phase, batch, m, e, affectedTests);
-                logHookIssue(phase, batch, m, e);
-                failures.add(issue);
-                if (stopOnFailure) {
-                    return failures;
-                }
+                if (stopOnFailure) return failures;
             }
         }
         return failures;
@@ -666,11 +795,9 @@ public final class ReportedRun {
 
     private void releaseChunks() {
         try {
-            HorizonQAMod.CHUNK_LOADER.releaseAll();
-        } catch (RuntimeException e) {
-            issues.add(cleanupIssue("Chunk release failed: " + errorMessage(e), e));
-        } catch (Error e) {
-            if (FatalErrors.isFatal(e)) throw e;
+            releaseTickets.run();
+        } catch (RuntimeException | Error e) {
+            FatalErrors.rethrow(e);
             issues.add(cleanupIssue("Chunk release failed: " + errorMessage(e), e));
         }
     }

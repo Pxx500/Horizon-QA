@@ -26,19 +26,21 @@ Use `pos("label")` when a position must be stored or passed to another API. Use 
 | Method | Use |
 |---|---|
 | `succeed()` | Pass immediately after synchronous assertions |
-| `succeedWhen(BooleanSupplier)` | Poll a positive condition once per test tick |
+| `succeedWhen(BooleanSupplier)` | Poll at END. A predicate still false at the deadline fails the case |
 | `succeedAtTimeout()` | Pass only after the full timeout window, usually for negative invariants |
 | `assumeTrue(boolean, String)` | Skip immediately when a runtime precondition is false |
 | `assumeFalse(boolean, String)` | Skip immediately when a runtime precondition is true |
 | `TickCallbackHandle onEachTick(String, Runnable)` | Register a named, initially enabled invariant or observer |
 | `TickCallbackHandle onEachTickDisabled(String, Runnable)` | Register a named callback for a later sequence window |
 | `startSequence()` | Build one ordered sequence of START/END actions and waits |
-| `afterTest(Runnable)` | Register cleanup that runs on pass, skip, failure, timeout, or error |
+| `afterTest(Runnable)` | Register cleanup that runs on pass, skip, failure, timeout, or error, in reverse registration order |
 | `afterTestAsync(int, Supplier<? extends CompletionStage<?>>)` | Register bounded asynchronous teardown before ordinary cleanup |
 | `hasFailed()` | Check on the server thread if execution or a previous cleanup has failed or timed out |
 | `getTestId()` | Obtain the selected test id including its parameter case suffix |
+| `TickProfile profileTicks(String, int, int)` | [Measure server ticks](#profiling-server-ticks) after a warmup window |
 | `artifact(String)` | Get the path for a [file the test keeps](../guide/writing-tests.md#keeping-files-from-a-test) |
 | `recordDiagnostic(String)` | Append a report line from the server test thread |
+| `liveBreakpoint(String)` | Record `breakpoint=<reason>` and [pause a live session](../guide/live-testing.md#breakpoints) at the next tick boundary. Ordinary CI and `shared-run` keep running |
 
 For [client scenarios](../guide/client-tests.md), `ClientTest.scenario(helper)` creates the sequence and attaches one session. Register client-thread cleanup with `scenario.afterTest(c -> ...)`. Independent `helper.afterTestAsync(...)` callbacks can coexist with that session.
 
@@ -48,11 +50,26 @@ See [Sequences and timing](../guide/sequences.md) for phase ordering and bounded
 
 A failed assumption aborts the current method or callback and records its message as the skip reason. Cleanup registered with `afterTest` still runs. Use holder-level `requiredMods` for optional class dependencies that must be checked before class loading; use assumptions for runtime state such as configuration, registrations, or capabilities that discovery cannot know.
 
-Both methods require a non-blank diagnostic name. Callback failures retain their original throwable and
+`onEachTick` and `onEachTickDisabled` require a non-blank diagnostic name. Callback failures retain their original throwable and
 position while reports identify the named callback. Call `disable()` to pause the callback, `enable()` to
 resume it, or `remove()` to unregister it permanently. These operations are idempotent; enabling or
 disabling a removed handle has no effect. Actual registration and state changes appear in the test event
 log. See [Scoped sequence windows](../guide/negative-tests.md#scoped-sequence-windows).
+
+## Profiling server ticks
+
+`helper.profileTicks("workload", 10, 40)` skips the next 10 whole server ticks, then measures 40. Call it on the server thread with a non-blank name, 0 to 120,000 warmup ticks and 1 to 12,000 sample ticks. Each window measures the entire server, including other active tests. Select one benchmark at a time for repeatable comparisons.
+
+```java
+TickProfile profile = helper.profileTicks("workload", 10, 40);
+helper.succeedWhen(profile::isComplete);
+```
+
+`profile.result()` returns a `TickProfileResult` after completion and throws `IllegalStateException` while running. `profile.artifactFile()` points to `profile-workload.json` in the test's artifact directory. Characters outside ASCII letters, digits, dot, underscore and dash become underscores in the filename. Use distinct names after this substitution. Cleanup writes a truncated result if the test ends early.
+
+`TickProfileResult.assertMeanUnder(double maxMeanMs)` and `assertP95Under(double maxP95Ms)` check inclusive millisecond budgets. Both throw `AssertionError` if the sample is empty or the corresponding statistic exceeds its limit. Check `interrupted()` and `truncated()` separately if you require an uninterrupted, complete window.
+
+`TickProfileResult.toJson()` uses the same [measurement fields and comparison command](../guide/live-testing.md#profile-server-ticks) in CI and live sessions. The runnable `horizonqaexamples:ProfileBenchmarkTests.tickWorkloadBenchmark` example checks the sample count and artifact before passing.
 
 ## Client scenarios
 
@@ -106,9 +123,11 @@ All coordinates in these methods are test-local.
 
 `countItems` and `assertInventoryCount` sum matching item, damage, and NBT across every slot while ignoring the template stack size. Exact counts may be zero. `setSlot` and `clearSlot` bypass normal sided insertion and extraction rules for fixture setup and mark the inventory dirty after mutation.
 
+On a mismatch, `assertInventoryCount` attaches a `FailureDiagnostic` to the `GameTestAssertException`. Pass the label directly to preserve it in [the JSON report](reports.md#exact-inventory-counts). The `TestPos` and coordinate overloads report the test-local position. A bounded sequence wait that times out exposes the last assertion's diagnostic. `GameTestAssertException.diagnostic()` and `CaseResult.diagnostic()` return `null` when the reported failure supplied no structured facts.
+
 When a test already has an `IInventory`, the corresponding low-level operations are `InventoryHelper.count`, `InventoryHelper.setSlot`, and `InventoryHelper.clearSlot`.
 
-`assertInventoryContains` honors the expected `ItemStack` size as a minimum. The fluent GregTech `Bus.assertContains(ItemStack)` API matches item identity and metadata but ignores stack size; use `ItemMatcher.count(...)` there when quantity matters.
+`assertInventoryContains` honors the expected `ItemStack` size as a minimum. The fluent GregTech `Bus.assertContains(ItemStack)` and `BusGroup.assertContains(ItemStack)` match item, damage and NBT and treat the size as a minimum over all their slots. `Bus.assertNotContains(ItemStack)` ignores the size, so any amount fails. Use `ItemMatcher.of(stack).count(n)` for a minimum in one matching slot or `assertInventoryCount` for an exact inventory total.
 
 ## Entities and players
 
@@ -120,21 +139,23 @@ When a test already has an `IInventory`, the corresponding low-level operations 
 | Inspect entity NBT | `getEntityNBT`, `assertEntityNBT`, `assertEntityNBTPath` |
 | Simulate player interaction | `spawnFakePlayer`, `simulateRightClick`, `simulateLeftClick` |
 
-Entity positions and bounding boxes are test-local. Spawned fake players should be treated as fixture state and kept within the test boundary.
+Entity positions and bounding boxes are test-local. Each `spawnFakePlayer` call returns a new player with an empty inventory. Keep it within the test boundary.
 
 ## Redstone and world controls
 
 - `setRedstoneInput`, `pulseRedstone`, and `assertRedstonePower`
-- `disableRandomTicks`
-- `fixWorldTime`
-- `setWeather`
+- `disableRandomTicks` stops crop growth, leaf decay and other random block ticks. Scheduled block updates still run
+- `fixWorldTime` sets the time and stops the daylight cycle
+- `setWeather` changes `World.isRaining()` and `World.isThundering()` immediately
 - `getWorld()` for an operation not covered by the helper
+
+These three controls affect every test running at the same time, so [give such tests their own batch](../concepts/fixtures-and-isolation.md#spatial-separation-and-global-state). Cleanup restores the original state.
 
 When using `getWorld()`, convert a local position exactly once with `helper.absolute(...)`.
 
 ## Diagnostics and GTNH
 
-Elapsed time is measured automatically by the runner and sequence. No per-test stopwatch is needed. `GameTestInstance.timing()` returns immutable total/execution/cleanup observations, and `stepResults()` returns structured step measurements. The same data reaches JSON and JUnit through `CaseResult` and `RunResult`. The client scenario records each operation and execution side automatically. See [timing reports](../guide/ci.md#wall-time-measurement-and-progress).
+Elapsed time is measured automatically by the runner and sequence. No per-test stopwatch is needed. The JSON report includes total, execution, cleanup and step measurements. JUnit reports elapsed suite and case times. The client scenario records each operation and execution side automatically. See [timing reports](reports.md#wall-time-measurement-and-progress).
 
 `getRecorder()` returns the typed per-test event log. Use it when an assertion naturally depends on history, such as the number of completed recipes.
 

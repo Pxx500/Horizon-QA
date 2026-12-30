@@ -45,10 +45,6 @@ public final class MainWindowDriver implements WindowDriver {
         LwjglInput.move(screen, x, y);
     }
 
-    public void mouse(GuiScreen screen, int x, int y, int button, boolean down) {
-        LwjglInput.mouse(screen, x, y, button, down);
-    }
-
     public void scroll(GuiScreen screen, int x, int y, int delta) {
         LwjglInput.scroll(screen, x, y, delta);
     }
@@ -59,6 +55,14 @@ public final class MainWindowDriver implements WindowDriver {
 
     public void shift(GuiScreen screen, boolean down) {
         LwjglInput.shift(screen, down);
+    }
+
+    public void beginClick(GuiScreen screen, int x, int y, int button) {
+        LwjglInput.beginClick(screen, x, y, button);
+    }
+
+    public boolean hasActiveClick() {
+        return LwjglInput.hasActiveClick();
     }
 
     public void beginDrag(GuiScreen screen, int x, int y, int button) {
@@ -75,6 +79,16 @@ public final class MainWindowDriver implements WindowDriver {
 
     public CompletableFuture<Void> inputConsumed() {
         return CompletableFuture.completedFuture(null);
+    }
+
+    public CompletableFuture<Void> finishGesture() {
+        LwjglInput.finishGesture();
+        return inputConsumed();
+    }
+
+    /** Even a cancelled press needs a matching mouse-up to clear GuiScreen's drag state */
+    public void cancelGesture() {
+        LwjglInput.finishGesture();
     }
 
     public void release() {

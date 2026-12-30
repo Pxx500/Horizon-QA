@@ -1,6 +1,10 @@
 package com.gtnewhorizons.horizonqa.internal;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.nio.file.Path;
@@ -67,10 +71,119 @@ public class MultiplayerReplyTest {
     }
 
     @Test
-    public void ordinaryClientExceptionRemainsAnOptionalFailure() throws Exception {
-        RunResult run = optionalCase(new IllegalArgumentException("bad value"));
-        assertEquals(1, run.optionalFailures());
-        assertEquals(0, run.exitCode());
+    public void timeoutWithdrawsUnreadClickBeforeLaterCleanupFinishes() throws Exception {
+        Path directory = folder.getRoot()
+            .toPath();
+        var stalled = new CompletableFuture<Void>();
+        var method = MultiplayerReplyTest.class
+            .getMethod("delayedCleanup", GameTestHelper.class, Path.class, CompletableFuture.class);
+        var definition = new GameTestDefinition("mod:Test.delayedCleanup", method, "", 40, "", true, 0)
+            .withArguments("remote", 0, new Object[] { directory, stalled });
+        var instance = new GameTestInstance(definition, 0, 0, 0);
+        instance.start(null);
+        for (int tick = 0; tick < 10 && !instance.getStatus()
+            .isDone(); tick++) {
+            instance.tickStart();
+            instance.tickEnd();
+        }
+        assertTrue(instance.getFailureCause() instanceof SequenceStepTimeoutException);
+        assertFalse(instance.isDone());
+        assertNull(new MultiplayerFiles.Inbox(directory).poll());
+        stalled.complete(null);
+        instance.tickEnd();
+        assertTrue(instance.isDone());
+        assertNull(instance.getCleanupFailureCause());
+        assertTrue(
+            instance.getDiagnostics()
+                .contains("Alice pendingAction=mod:click"));
+    }
+
+    public static void delayedCleanup(GameTestHelper helper, Path directory, CompletableFuture<Void> stalled) {
+        var participant = new MultiplayerRun.Participant("Alice", directory);
+        var sequence = (SequenceRunner) helper.startSequence();
+        helper.afterTestAsync(200, () -> {
+            participant.finishCase(helper);
+            return CompletableFuture.completedFuture(null);
+        });
+        helper.afterTestAsync(30, () -> {
+            assertTrue(MultiplayerFiles.expired(directory, 1));
+            return stalled;
+        });
+        sequence.thenExecuteAsync("click", 2, () -> participant.action(sequence, "mod:click", "", 0))
+            .thenSucceed();
+    }
+
+    @Test
+    public void wholeTestTimeoutRejectsFallbackToPreviousParticipant() throws Exception {
+        assertFallbackRejected(3, GameTestTimeoutException.class);
+    }
+
+    @Test
+    public void stepTimeoutRejectsFallbackToPreviousParticipant() throws Exception {
+        assertFallbackRejected(40, SequenceStepTimeoutException.class);
+    }
+
+    private void assertFallbackRejected(int timeoutTicks, Class<? extends Throwable> expectedFailure) throws Exception {
+        var recovery = new Recovery(
+            folder.newFolder("Alice")
+                .toPath(),
+            folder.newFolder("Bob")
+                .toPath());
+        var method = MultiplayerReplyTest.class.getMethod("recoverOnTimeout", GameTestHelper.class, Recovery.class);
+        var definition = new GameTestDefinition("mod:Test.recoverOnTimeout", method, "", timeoutTicks, "", true, 0)
+            .withArguments("remote", 0, new Object[] { recovery });
+        var instance = new GameTestInstance(definition, 0, 0, 0);
+        instance.start(null);
+        for (int tick = 0; tick < timeoutTicks && !instance.getStatus()
+            .isDone(); tick++) {
+            instance.tickStart();
+            instance.tickEnd();
+        }
+        assertTrue(expectedFailure.isInstance(instance.getFailureCause()));
+        assertFalse(instance.isDone());
+        assertNull(recovery.bobInbox.poll());
+        assertTrue(recovery.fallback.isCompletedExceptionally());
+        var failure = assertThrows(CompletionException.class, recovery.fallback::join);
+        assertTrue(failure.getCause() instanceof IllegalStateException);
+        recovery.stalled.complete(null);
+        instance.tickEnd();
+        assertTrue(instance.isDone());
+        assertNull(instance.getCleanupFailureCause());
+    }
+
+    private static final class Recovery {
+
+        final MultiplayerRun.Participant alice;
+        final MultiplayerRun.Participant bob;
+        final MultiplayerFiles.Inbox bobInbox;
+        final CompletableFuture<Void> stalled = new CompletableFuture<>();
+        CompletableFuture<Void> fallback;
+
+        Recovery(Path aliceDirectory, Path bobDirectory) {
+            alice = new MultiplayerRun.Participant("Alice", aliceDirectory);
+            bob = new MultiplayerRun.Participant("Bob", bobDirectory);
+            bobInbox = new MultiplayerFiles.Inbox(bobDirectory);
+        }
+    }
+
+    public static void recoverOnTimeout(GameTestHelper helper, Recovery recovery) {
+        var sequence = (SequenceRunner) helper.startSequence();
+        helper.afterTestAsync(30, () -> recovery.stalled);
+        // Bob's withdrawal runs first, while he is idle. Cancelling Alice's click then triggers the fallback.
+        sequence.thenExecuteAsync("Bob acts first", 5, () -> {
+            var first = recovery.bob.action(sequence, "mod:first", "", 0);
+            recovery.bobInbox.reply(recovery.bobInbox.poll(), null, Collections.emptyList());
+            recovery.bob.poll("Bob"::equals);
+            return first;
+        })
+            .thenExecuteAsync("Alice times out", 5, () -> {
+                recovery.fallback = recovery.alice.action(sequence, "mod:click", "", 0)
+                    .handle((value, error) -> null)
+                    .thenCompose(value -> recovery.bob.action(sequence, "mod:fallback", "", 0));
+                // Cancelling the step's outer stage must still allow the recovery callback to run.
+                return recovery.fallback.thenRun(() -> {});
+            })
+            .thenSucceed();
     }
 
     @Test
@@ -82,7 +195,7 @@ public class MultiplayerReplyTest {
         MultiplayerFiles.expire(dir, 1);
         MultiplayerFiles.publish(MultiplayerFiles.requestFile(dir, 2), new MultiplayerFiles.Request("2", "", "", true));
         MultiplayerFiles.Inbox inbox = new MultiplayerFiles.Inbox(dir);
-        org.junit.Assert.assertNull(inbox.poll());
+        assertNull(inbox.poll());
         MultiplayerFiles.Request cleanup = inbox.poll();
         assertTrue(cleanup.captureFailure);
         assertEquals("", cleanup.action);
@@ -105,9 +218,10 @@ public class MultiplayerReplyTest {
             CompletableFuture.completedFuture(null),
             Collections.singletonList("lastScreen=GuiChest"));
         Path cleanup = dir.resolve("2.reply.json");
-        org.junit.Assert.assertNull(MultiplayerFiles.read(cleanup, Reply.class));
+        assertNull(MultiplayerFiles.read(cleanup, Reply.class));
         action.completeExceptionally(new AssertionError("late failure"));
         Reply reply = MultiplayerFiles.read(cleanup, Reply.class);
+        assertNotNull(reply);
         assertEquals(Collections.singletonList("lastScreen=GuiChest"), reply.diagnostics);
         CompletableFuture<Void> result = new CompletableFuture<>();
         reply.complete(result, "Alice", "");
@@ -120,10 +234,12 @@ public class MultiplayerReplyTest {
             .toPath();
         MultiplayerFiles
             .publish(MultiplayerFiles.requestFile(dir, 1), new MultiplayerFiles.Request("1", "mod:click", "", false));
-        assertEquals("mod:click", MultiplayerFiles.claim(dir, 1).action);
+        MultiplayerFiles.Request claimed = MultiplayerFiles.claim(dir, 1);
+        assertNotNull(claimed);
+        assertEquals("mod:click", claimed.action);
         MultiplayerFiles.expire(dir, 1);
-        org.junit.Assert.assertFalse(MultiplayerFiles.expired(dir, 1));
-        org.junit.Assert.assertNull(MultiplayerFiles.claim(dir, 1));
+        assertFalse(MultiplayerFiles.expired(dir, 1));
+        assertNull(MultiplayerFiles.claim(dir, 1));
     }
 
     private RunResult optionalCase(Throwable failure) throws Exception {

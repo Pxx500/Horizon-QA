@@ -10,8 +10,12 @@ import java.util.function.Consumer;
 
 import net.minecraft.world.WorldServer;
 
+import org.apache.commons.lang3.exception.ExceptionUtils;
+import org.apache.logging.log4j.LogManager;
+
 import com.gtnewhorizons.horizonqa.HorizonQAProperties;
 import com.gtnewhorizons.horizonqa.api.PlacedStructure;
+import com.gtnewhorizons.horizonqa.live.LiveGate;
 
 public final class GameTestRunner {
 
@@ -132,15 +136,21 @@ public final class GameTestRunner {
     public static void handleTickEnd() {
         ReportedRun.pollAbortRequest();
         GameTestRunner runner = activeRunner();
-        if (runner == null) return;
-        try {
-            runner.doTickEnd();
-            ReportedRun.updateProgress();
-            runner.releaseIfIdle();
-        } catch (RuntimeException | Error e) {
-            runner.abortAfterFailure("Execution failed during the END phase", e);
-            throw e;
+        if (runner != null) {
+            try {
+                runner.doTickEnd();
+                ReportedRun.updateProgress();
+                runner.releaseIfIdle();
+            } catch (RuntimeException | Error e) {
+                runner.abortAfterFailure("Execution failed during the END phase", e);
+                throw e;
+            }
         }
+        LiveGate.onServerTickEnd();
+    }
+
+    public static synchronized boolean isActive() {
+        return activeRunner != null;
     }
 
     public static synchronized boolean isBatchActive() {
@@ -169,8 +179,15 @@ public final class GameTestRunner {
 
     public static void shutdown() {
         GameTestRunner runner = activeRunner();
-        if (runner != null) {
+        if (runner == null) return;
+        boolean manual = runner.kind == Kind.MANUAL;
+        try {
             runner.abortAndRelease("Server stopped before test completion", null);
+        } catch (RuntimeException | Error failure) {
+            if (!manual) throw failure;
+            FatalErrors.rethrow(failure);
+            LogManager.getLogger("GameTest")
+                .error("Manual laboratory cleanup failed at shutdown:\n{}", ExceptionUtils.getStackTrace(failure));
         }
     }
 
@@ -251,7 +268,7 @@ public final class GameTestRunner {
         }
     }
 
-    private void releaseIfIdle() {
+    void releaseIfIdle() {
         if (!running && onFirstTick == null && manualCleanup == null) {
             release();
         }

@@ -26,7 +26,10 @@ final class OffscreenWindowDriver implements WindowDriver {
     private final ClientTaskQueue operations;
     private final Runnable unsubscribe;
     private long frames;
+    private int heldButton = -1;
+    private boolean shiftHeld;
     private boolean dragging;
+    private GuiScreen gestureScreen;
     private CompletableFuture<Void> input;
     private CompletableFuture<Void> resize;
     private Point requestedSize;
@@ -174,11 +177,6 @@ final class OffscreenWindowDriver implements WindowDriver {
         SdlInput.move(id, p.x, p.y, false);
     }
 
-    public void mouse(GuiScreen screen, int x, int y, int button, boolean down) {
-        Point p = coordinates(screen, x, y);
-        SdlInput.mouse(id, p.x, p.y, button, down);
-    }
-
     public void scroll(GuiScreen screen, int x, int y, int delta) {
         move(screen, x, y);
         SdlInput.scroll(id, delta);
@@ -190,13 +188,49 @@ final class OffscreenWindowDriver implements WindowDriver {
     }
 
     public void shift(GuiScreen screen, boolean down) {
+        if (down) gestureScreen = screen;
+        shiftHeld = down;
         key(screen, Keyboard.KEY_LSHIFT, '\0', down);
     }
 
+    public void beginClick(GuiScreen screen, int x, int y, int button) {
+        press(screen, x, y, button, false);
+    }
+
     public void beginDrag(GuiScreen screen, int x, int y, int button) {
-        if (dragging) throw new IllegalStateException("A drag is already active in " + description());
-        dragging = true;
-        mouse(screen, x, y, button, true);
+        press(screen, x, y, button, true);
+    }
+
+    private void press(GuiScreen screen, int x, int y, int button, boolean drag) {
+        if (heldButton >= 0) throw new IllegalStateException("A mouse button is already held in " + description());
+        heldButton = button;
+        gestureScreen = screen;
+        dragging = drag;
+        move(screen, x, y);
+        SdlInput.button(id, button, true);
+    }
+
+    public boolean hasActiveClick() {
+        return !dragging && gestureScreen != null && isOpen() && gestureScreen == screen();
+    }
+
+    // The host tracks held input for the window, so a replacement screen also needs the release
+    public CompletableFuture<Void> finishGesture() {
+        CompletableFuture<Void> buttonReleased = CompletableFuture.completedFuture(null);
+        if (heldButton >= 0 && isOpen()) {
+            SdlInput.button(id, heldButton, false);
+            buttonReleased = inputConsumed();
+        }
+        return buttonReleased.thenCompose(ignored -> {
+            if (!shiftHeld || !isOpen()) return CompletableFuture.completedFuture(null);
+            shift(gestureScreen, false);
+            return inputConsumed();
+        })
+            .whenComplete((ignored, error) -> release());
+    }
+
+    public void cancelGesture() {
+        release();
     }
 
     public void dragMove(GuiScreen screen, int x, int y) {
@@ -208,7 +242,10 @@ final class OffscreenWindowDriver implements WindowDriver {
     }
 
     public void release() {
+        heldButton = -1;
+        shiftHeld = false;
         dragging = false;
+        gestureScreen = null;
         SdlInput.release(id);
     }
 

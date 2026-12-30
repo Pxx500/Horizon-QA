@@ -4,7 +4,6 @@ import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.util.Locale;
 
 import org.apache.commons.lang3.text.translate.JavaUnicodeEscaper;
@@ -16,6 +15,8 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties;
+import com.gtnewhorizons.horizonqa.api.FailureDiagnostic;
+import com.gtnewhorizons.horizonqa.api.TestPos;
 
 public final class StatusJsonReporter {
 
@@ -42,18 +43,24 @@ public final class StatusJsonReporter {
     }
 
     public static void write(RunResult result, File outputFile) throws IOException {
-        AtomicReportWriter.write(
-            outputFile,
-            tempFile -> Files.write(tempFile, toJson(result, outputFile).getBytes(StandardCharsets.UTF_8)));
+        write(result, outputFile, ReportConfig.fromProperties());
+    }
+
+    public static void write(RunResult result, File outputFile, ReportConfig config) throws IOException {
+        AtomicReportWriter.writeJson(outputFile, toJson(result, outputFile, config));
     }
 
     static String toJson(RunResult result, File outputFile) {
+        return toJson(result, outputFile, ReportConfig.fromProperties());
+    }
+
+    private static String toJson(RunResult result, File outputFile, ReportConfig config) {
         JsonObject out = new JsonObject();
         out.addProperty("schemaVersion", SCHEMA_VERSION);
-        if (HorizonQAProperties.LAUNCH_ID != null) out.addProperty("launchId", HorizonQAProperties.LAUNCH_ID);
+        if (config.launchId() != null) out.addProperty("launchId", config.launchId());
         out.addProperty("status", result.status());
         out.addProperty("exitCode", result.exitCode());
-        out.add("configuration", configuration());
+        out.add("configuration", configuration(result, config));
         out.add("counts", counts(result));
         out.addProperty("wallTimeSeconds", wallTimeSeconds(result.elapsed()));
         out.add("timing", elapsed(result.elapsed()));
@@ -67,27 +74,28 @@ public final class StatusJsonReporter {
         return ASCII.translate(GSON.toJson(out)) + "\n";
     }
 
-    private static JsonObject configuration() {
+    private static JsonObject configuration(RunResult result, ReportConfig config) {
         JsonObject out = new JsonObject();
-        out.addProperty("mode", HorizonQAProperties.modeName());
-        out.addProperty("rawMode", HorizonQAProperties.rawMode());
+        out.addProperty("mode", config.mode());
+        out.addProperty("rawMode", config.rawMode());
         out.addProperty("world", HorizonQAProperties.worldPolicyName());
         out.addProperty("rawWorld", HorizonQAProperties.rawWorld());
-        out.addProperty("autoRun", HorizonQAProperties.autoRunTests());
+        out.addProperty("autoRun", config.autoRun());
         out.addProperty("rawAutoRun", HorizonQAProperties.rawAutoRun());
-        out.addProperty("stopServer", HorizonQAProperties.stopServerAfterRun());
+        out.addProperty("stopServer", config.stopServer());
         out.addProperty("rawStopServer", HorizonQAProperties.rawStopServer());
         out.addProperty("turbo", HorizonQAProperties.turboMultiplier());
         out.addProperty("rawTurbo", HorizonQAProperties.rawTurbo());
         out.addProperty("gridOrigin", HorizonQAProperties.gridOriginName());
         out.addProperty("rawGridOrigin", HorizonQAProperties.rawGridOrigin());
-        out.addProperty("tests", HorizonQAProperties.rawTests());
-        out.addProperty("selectsAllTests", HorizonQAProperties.selectsAllTests());
-        out.addProperty("allowNoTests", HorizonQAProperties.allowNoTests());
+        out.addProperty("tests", config.tests());
+        out.addProperty("selectionMode", result.selectionMode());
+        out.addProperty("selectsAllTests", config.selectsAllTests());
+        out.addProperty("allowNoTests", config.allowNoTests());
         out.addProperty("eventsEnabled", HorizonQAProperties.eventsEnabled());
-        out.addProperty("reportFile", HorizonQAProperties.reportFile());
-        out.addProperty("reportDir", HorizonQAProperties.reportDir());
-        out.addProperty("statusFile", HorizonQAProperties.statusFile());
+        out.addProperty("reportFile", config.reportFile());
+        out.addProperty("reportDir", config.reportDir());
+        out.addProperty("statusFile", config.statusFile());
         return out;
     }
 
@@ -119,7 +127,7 @@ public final class StatusJsonReporter {
         return out;
     }
 
-    private static JsonObject issue(IssueResult issue) {
+    static JsonObject issue(IssueResult issue) {
         JsonObject out = new JsonObject();
         out.addProperty("id", issue.id());
         out.addProperty("kind", issue.kind());
@@ -213,6 +221,49 @@ public final class StatusJsonReporter {
         out.addProperty("message", resultCase.failureMessage());
         out.addProperty("type", resultCase.failureType());
         addText(out, "stackTrace", resultCase.failureTrace());
+        if (resultCase.diagnostic() != null) out.add("diagnostic", diagnostic(resultCase));
+        return out;
+    }
+
+    private static JsonObject diagnostic(CaseResult resultCase) {
+        FailureDiagnostic diagnostic = resultCase.diagnostic();
+        FailureDiagnostic.Details details = diagnostic.details();
+        JsonObject out = new JsonObject();
+        out.addProperty("code", details.code());
+        TestPos pos = diagnostic.position();
+        JsonObject position = new JsonObject();
+        position.addProperty("x", pos.x());
+        position.addProperty("y", pos.y());
+        position.addProperty("z", pos.z());
+        out.add("position", position);
+        if (details instanceof FailureDiagnostic.ItemCountMismatch count) {
+            addText(out, "target", count.target());
+            addText(out, "item", count.item());
+            out.addProperty("metadata", count.metadata());
+            out.addProperty("expected", count.expected());
+            out.addProperty("actual", count.actual());
+        } else if (details instanceof FailureDiagnostic.MachineTimeout timeout) {
+            out.addProperty("started", timeout.started());
+            out.addProperty("elapsedTicks", timeout.elapsedTicks());
+            if (timeout.progressTicks() != null) out.addProperty("progressTicks", timeout.progressTicks());
+            if (timeout.durationTicks() != null) out.addProperty("durationTicks", timeout.durationTicks());
+        }
+        if (resultCase.failed() || resultCase.timedOut()) {
+            for (StepResult step : resultCase.steps()) {
+                if ("FAILED".equals(step.status())) {
+                    out.addProperty("stepIndex", step.index());
+                    break;
+                }
+            }
+        }
+        JsonArray events = new JsonArray();
+        for (FailureDiagnostic.Event event : diagnostic.recentEvents()) {
+            JsonObject entry = new JsonObject();
+            entry.addProperty("type", event.type());
+            entry.addProperty("tick", event.tick());
+            events.add(entry);
+        }
+        if (events.size() > 0) out.add("recentEvents", events);
         return out;
     }
 

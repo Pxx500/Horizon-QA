@@ -13,6 +13,8 @@ Interactive failures are logged immediately, but they do not print the same 20-l
 
 Set `-Dhorizonqa.events=off` on the server JVM to disable recording. Event suppliers are not evaluated while recording is disabled, so payload work is skipped.
 
+[Structured failure diagnostics](reports.md#failure-diagnostics) include up to eight recent event types and ticks at the assertion. Disabling recording omits this list and leaves the assertion facts and sequence step information available.
+
 ## Line format and clock
 
 Reporters format each entry as:
@@ -31,23 +33,22 @@ The sequence scheduler and time-warp use different loops, even though both contr
 
 ## Representative trace
 
+These lines come from a run of `horizonqaexamples:GTNHExampleTests.testTitaniumSmelting`. The excerpt omits intermediate events. The controller's world position depends on the selected cases.
+
 ```text
-[t=    0] [lifecycle  ] Placed template 'mymod:ebf' at TestPos{x=256, y=64, z=256} (5×4×5)
-[t=    0] [lifecycle  ] Test mymod:EbfTests.smelt started at TestPos{x=256, y=64, z=256}
-[t=    0] [structure  ] MTEElectricBlastFurnace formed at TestPos{x=258, y=64, z=258} (OBSERVED_ON_FIRST_POLL, 2ib/1ob/1eh)
-[t=    0] [resource   ] Inserted 1× Nickel Dust into TestPos{x=257, y=64, z=258}
-[t=    0] [energy     ] EU supply job: 1920 EU/t × 1 A for 900t into TestPos{x=259, y=64, z=258}
+[t=    0] [structure  ] checkStructure(forceReset=true) at TestPos{x=41, y=64, z=0} → formed
+[t=    0] [energy     ] EU supply job: 2048 EU/t × 1 A for 900t into TestPos{x=40, y=64, z=0}
 [t=    0] [lifecycle  ] Time-warp started (maxTicks=1500, watching 1 controller(s))
-[t=    1] [recipe     ] Recipe started at TestPos{x=258, y=64, z=258} (1920 EU/t × 200t, 1p)
-[t=  201] [recipe     ] Recipe finished at TestPos{x=258, y=64, z=258} (took 200t)
-[t=  201] [lifecycle  ] Time-warp finished after 201 simulated tick(s) (predicate)
+[t=    2] [recipe     ] Recipe started at TestPos{x=41, y=64, z=0} (-1920 EU/t × 450t, 1p)
+[t=  451] [recipe     ] Recipe finished at TestPos{x=41, y=64, z=0} (took 450t)
+[t=  451] [lifecycle  ] Time-warp finished after 451 simulated tick(s) (predicate)
 ```
 
-Read the trace in order: fixture, setup, supply, processing, and result. Absence is useful too. If a warp finishes without `RecipeStarted`, the controller never exposed an active recipe during that observed window.
+The controller completed a 450-tick recipe inside a synchronous warp. The case itself finished before the first normal tick, so its status JSON recorded `ticks: 0`. A controller can also be active at zero progress before `RecipeStarted` appears.
 
 ## Event sources
 
-Events come from three places:
+Four parts of HQA emit events.
 
 1. **Author-facing helpers** record successful setup or assertion-related actions such as bus insertion, fluid filling, EU job registration, maintenance repair, and temporary recipe changes.
 2. **The warp differ** snapshots watched controllers and emits formation, recipe, maintenance, and explosion transitions.
@@ -55,7 +56,7 @@ Events come from three places:
 4. **Fixture preparation, the test instance, and runners** record successful structure placement, test start,
    failure, finish, and supported isolation failures.
 
-`Multiblock.runRecipe` watches its controller automatically. `fastForwardTicks(n)` does not watch any controller unless the absolute positions are passed to its overload.
+`Multiblock.runRecipe` watches its controller automatically. `fastForwardTicks(n)` does not watch any controller unless the absolute positions are passed to its overload. Repeated positions count once in `WarpStarted.watchedControllers` and emit a single set of events. The differ reports controllers in the order they first appear in the list, even when a plant advances several recipes in one update. See `RunRecipeTests.duplicateWatchReportsEachFinishOnce` and `RunRecipeTests.watchPlantAndUnitInRequestOrder`.
 
 ## Emitted event catalog
 
@@ -78,8 +79,10 @@ instance, so they do not emit test events.
 `WarpFinished.stopReason` is:
 
 - `completed` when a fixed warp runs its full length.
-- `predicate` when a stop condition succeeds before the bound.
-- `timeout` when a conditional warp reaches the bound.
+- `predicate` when the stop condition is met, including on the final allowed tick.
+- `timeout` when a conditional warp uses its entire budget without meeting the stop condition.
+
+The stop reason describes the warp. A `predicate` stop can also mean `runRecipe` detected a lost controller or an aborted recipe and will throw.
 
 ### Sequences and per-tick callbacks
 
@@ -115,14 +118,14 @@ Explosion events currently use an `UNKNOWN` cause. Do not infer hatch-tier or ca
 
 | Record | Emitted when |
 |---|---|
-| `RecipeStarted` | Watched progress changes from idle to active |
+| `RecipeStarted` | The differ first observes positive progress for a cycle |
 | `RecipeProgressed` | Watched progress crosses 25%, 50%, or 75% |
-| `RecipeFinished` | Active progress reaches its end and returns to idle |
-| `RecipeAborted` | Active progress returns to idle before its expected end |
+| `RecipeFinished` | The differ observes a completed cycle return to idle or restart |
+| `RecipeAborted` | GregTech reports an abort or the watched recipe stops prematurely |
 | `TestRecipeInjected` | `withTestRecipe` adds a temporary recipe |
 | `TestRecipeRemoved` | Cleanup removes that temporary recipe |
 
-`RecipeAborted.reason` is the `CheckRecipeResult` ID observed after the stop when one is available. Treat it as diagnostic context, not a complete causal model.
+`RecipeAborted.reason` gives the GregTech shutdown key, such as `power_loss`. When the differ infers a premature stop without a shutdown, it reports the observed `CheckRecipeResult` ID or `unknown`.
 
 ### Resources and energy
 
@@ -159,33 +162,36 @@ The isolation scanner also adds warnings for non-air blocks outside a placed tem
 
 ## Differ behavior
 
-The warp differ compares one snapshot per watched controller after each simulated tick.
+The warp differ checks each watched controller immediately before and after the update that advances its recipe. It emits recipe events at the end of the simulated tick if the same controller is still present. This preserves an observed abort even when another tile re-enables the controller later that tick. See `RunRecipeTests.reenableAfterLastTickPowerLoss`.
+
+If a controller disappears or is replaced before the tick ends, the trace omits its recipe events for that tick, including any finish or abort. `runRecipe` fails on controller loss in either case.
 
 - A recipe that begins and finishes between observable snapshots may emit `RecipeFinished` without a preceding `RecipeStarted`.
-- A progress drop at least one tick before the expected maximum is classified as `RecipeAborted`; a drop at the end is classified as `RecipeFinished`.
+- A shutdown indicating failure takes precedence over progress, even on the last tick. `GTAdapter.getRecipeShutdownReason` treats a `NONE` shutdown as normal if the completion count advanced since the last active observation.
+- If an earlier tile interrupts processing and the controller picks up another recipe during its update, the interruption still records `RecipeAborted`. A progress drop alone does not establish an abort.
+- When progress visibly resets for a new cycle and another tile immediately stops it, the trace records `RecipeFinished` followed by `RecipeAborted` at zero progress. Consecutive one-tick recipes have no visible reset, so interrupting the second records only `RecipeAborted`.
+- If GregTech counts a one-tick recipe and immediately starts a longer recipe, progress can stay at zero. The change in duration and the increased completion count identify the first finish. In `RunRecipeTests.oneTickThenLongRecipe`, the trace records durations of 1 and 200 ticks in order. `runRecipe` keeps waiting until the second recipe finishes.
+- A controller such as the Purification Plant can restart at zero progress on the expected last tick without incrementing its recipe counter. This records a finish for the previous cycle while `runRecipe` keeps waiting for idle.
+- Generators such as the Large Steam Turbine can count a cycle every tick with progress staying at zero. The differ records one finish when the machine returns to idle. See `RunRecipeTests.turbineReportsOneFinishWhenIdle`.
+- `GTAdapter.reachedRecipeEnd` can infer a finish for uncounted work only across the expected final update. A stop at 199/200 outside that update is an abort unless GregTech counts a completed cycle. See `RunRecipeTests.stopBeforeFinalTick`.
+- `GTAdapter.forEachRecipeController` checks a Purification Plant's live links before and after each update. `GTAdapter.isFinalRecipeTick` uses the current plant's progress. A plant one tick ahead can finish a newly linked unit that still shows 2398/2400. The trace records the finish at the unit's position. See `RunRecipeTests.relinkToPlantOneTickAhead`.
+- When a unit switches plants between their updates, the trace keeps both observations in order. Two cycles can finish on the same simulated tick, even if a third starts at zero progress. See `RunRecipeTests.relinkBetweenPlantUpdates` and `RunRecipeTests.relinkStartsThirdCycleAtZero`.
+- If another tile stops and re-enables the plant while the unit stays active, the unit can lose a cycle without an observable abort. Check the [total output](../guide/gtnh-api.md#time-warp) separately.
 - Multiple newly broken maintenance flags in one tick produce multiple events in fixed tool order.
 - If a watched controller tile disappears, the differ emits `MachineExploded` and, if it was formed, `MachineDeformed`.
+- If a different GregTech meta tile replaces the controller during a warp, the differ stops watching that position without emitting a replacement event. `fastForwardTicks` continues. See `RunRecipeTests.replaceControllerDuringWarp`.
 
 ## Programmatic access
 
-Use the typed log when an assertion is naturally about history:
+To check how many cycles finished, insert this assertion **after** `ebf.runRecipe()` and before `helper.succeed()` in the [complete recipe test](../guide/gtnh-api.md#a-complete-multiblock-scenario). Import `com.gtnewhorizons.horizonqa.api.event.RecipeFinished` and keep event recording enabled.
 
 ```java
-@GameTest(template = "ebf")
-public static void exactlyOneRecipeFinished(GameTestHelper helper) {
-    helper.gtnh()
-        .multiblock(helper.pos("controller"))
-        .runRecipe();
-
-    long finished = helper.getRecorder()
-        .snapshot()
-        .stream()
-        .filter(RecipeFinished.class::isInstance)
-        .count();
-
-    helper.assertEquals(1L, finished);
-    helper.succeed();
-}
+long finished = helper.getRecorder()
+    .snapshot()
+    .stream()
+    .filter(RecipeFinished.class::isInstance)
+    .count();
+helper.assertEquals(1L, finished, "Expected one completed furnace cycle");
 ```
 
 `snapshot()` returns an unmodifiable list in emission order. Pattern-match or cast to a concrete record type to read its payload.

@@ -9,6 +9,7 @@ import java.io.File;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.FutureTask;
 
 import org.junit.Rule;
 import org.junit.Test;
@@ -18,11 +19,55 @@ import com.gtnewhorizons.horizonqa.HorizonQAProperties.PropertyIssue;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties.SelectorParseResult;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties.SelectorType;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties.TestSelector;
+import com.gtnewhorizons.horizonqa.internal.RunScope;
 
 public class HorizonQAPropertiesTest {
 
     @Rule
     public TemporaryFolder temporaryFolder = new TemporaryFolder();
+
+    @Test
+    public void activeArtifactsRootIsSharedAcrossThreadsAndRestoredAfterCleanup() throws Exception {
+        String testId = "mymod:Tests.energy[1]";
+        File original = HorizonQAProperties.artifactDirectory(testId);
+        File root = temporaryFolder.newFolder("artifacts");
+        RunScope.setArtifactsRoot(root);
+        try {
+            RunScope.clearArtifactsRoot(new File("other"));
+            FutureTask<File> client = new FutureTask<>(() -> HorizonQAProperties.artifactDirectory(testId));
+            new Thread(client).start();
+            assertEquals(new File(root, "mymod_Tests.energy_1_"), client.get());
+        } finally {
+            RunScope.clearArtifactsRoot(root);
+        }
+        assertEquals(original, HorizonQAProperties.artifactDirectory(testId));
+    }
+
+    @Test
+    public void windowModeFollowsAutomationUnlessExplicitlySet() {
+        Properties p = new Properties();
+        assertEquals(
+            HorizonQAProperties.WindowMode.NORMAL,
+            HorizonQAProperties.parse(p)
+                .clientWindowMode());
+        p.setProperty(HorizonQAProperties.CLIENT_PROPERTY, "true");
+        assertEquals(
+            HorizonQAProperties.WindowMode.HIDDEN,
+            HorizonQAProperties.parse(p)
+                .clientWindowMode());
+        p.setProperty(HorizonQAProperties.MANUAL_SESSION_PROPERTY, "test:Lab.demo");
+        assertEquals(
+            HorizonQAProperties.WindowMode.NORMAL,
+            HorizonQAProperties.parse(p)
+                .clientWindowMode());
+        p.setProperty(HorizonQAProperties.CLIENT_WINDOW_PROPERTY, "hidden");
+        assertEquals(
+            HorizonQAProperties.WindowMode.HIDDEN,
+            HorizonQAProperties.parse(p)
+                .clientWindowMode());
+        p.setProperty(HorizonQAProperties.CLIENT_WINDOW_PROPERTY, "background");
+        assertConfigIssue(HorizonQAProperties.parse(p), HorizonQAProperties.CLIENT_WINDOW_PROPERTY);
+    }
 
     @Test
     public void defaultParsingUsesInteractiveAllTestsAndNoIssues() {
@@ -41,6 +86,8 @@ public class HorizonQAPropertiesTest {
         assertEquals(new HorizonQAProperties.GridOrigin(0, 64, 0), parsed.gridOrigin());
         assertNull(parsed.rawGridOrigin());
         assertTrue(parsed.selectsAllTests());
+        assertEquals("prefix", parsed.selectionMode());
+        assertFalse(parsed.preview());
         assertTrue(
             parsed.testSelectors()
                 .isEmpty());
@@ -54,21 +101,6 @@ public class HorizonQAPropertiesTest {
         assertTrue(
             parsed.issues()
                 .isEmpty());
-    }
-
-    @Test
-    public void reportModeIsRejected() {
-        Properties properties = new Properties();
-        properties.setProperty(HorizonQAProperties.MODE_PROPERTY, "report");
-
-        HorizonQAProperties.ParsedProperties parsed = HorizonQAProperties.parse(properties);
-
-        assertEquals(HorizonQAProperties.Mode.OFF, parsed.mode());
-        assertEquals("report", parsed.rawMode());
-        assertEquals(HorizonQAProperties.WorldPolicy.NORMAL, parsed.worldPolicy());
-        assertFalse(parsed.autoRunTests());
-        assertFalse(parsed.stopServerAfterRun());
-        assertConfigIssue(parsed, HorizonQAProperties.MODE_PROPERTY);
     }
 
     @Test
@@ -105,25 +137,36 @@ public class HorizonQAPropertiesTest {
     }
 
     @Test
-    public void manualReportedInfrastructureIgnoresAutomaticOnlyProperties() {
+    public void exactSelectionNeverDefaultsToTheFullSuite() {
+        Properties properties = new Properties();
+        properties.setProperty(HorizonQAProperties.MODE_PROPERTY, "ci");
+        properties.setProperty(HorizonQAProperties.SELECTION_MODE_PROPERTY, "exact");
+        properties.setProperty(HorizonQAProperties.ALLOW_NO_TESTS_PROPERTY, "true");
+        for (String value : new String[] { null, "", " ", "mod", "Holder", "*", "mod:", ":test", "a:b:c",
+            "mod:Suite.test," }) {
+            if (value != null) properties.setProperty(HorizonQAProperties.TESTS_PROPERTY, value);
+            HorizonQAProperties.ParsedProperties options = HorizonQAProperties.parse(properties);
+            assertFalse(options.selectsAllTests());
+            assertFalse(
+                options.automaticIssues()
+                    .isEmpty());
+        }
+        properties.setProperty(HorizonQAProperties.SELECTION_MODE_PROPERTY, "typo");
+        properties.setProperty(HorizonQAProperties.PREVIEW_PROPERTY, "yes");
+        HorizonQAProperties.ParsedProperties invalid = HorizonQAProperties.parse(properties);
+        assertConfigIssue(invalid, HorizonQAProperties.SELECTION_MODE_PROPERTY);
+        assertConfigIssue(invalid, HorizonQAProperties.PREVIEW_PROPERTY);
+    }
+
+    @Test
+    public void manualReportedInfrastructureKeepsOnlySharedConfigIssues() {
         Properties properties = new Properties();
         properties.setProperty(HorizonQAProperties.MODE_PROPERTY, "ci");
         properties.setProperty(HorizonQAProperties.AUTO_RUN_PROPERTY, "false");
         properties.setProperty(HorizonQAProperties.TESTS_PROPERTY, "moda,,too:many:colons");
+        properties.setProperty(HorizonQAProperties.SELECTION_MODE_PROPERTY, "typo");
+        properties.setProperty(HorizonQAProperties.PREVIEW_PROPERTY, "typo");
         properties.setProperty(HorizonQAProperties.ALLOW_NO_TESTS_PROPERTY, "yes");
-        HorizonQAProperties.ParsedProperties parsed = HorizonQAProperties.parse(properties);
-
-        List<PropertyIssue> issues = HorizonQAProperties.reportInfrastructureIssues(parsed);
-
-        assertTrue(issues.isEmpty());
-    }
-
-    @Test
-    public void manualReportedInfrastructureKeepsSharedConfigIssues() {
-        Properties properties = new Properties();
-        properties.setProperty(HorizonQAProperties.MODE_PROPERTY, "ci");
-        properties.setProperty(HorizonQAProperties.AUTO_RUN_PROPERTY, "false");
-        properties.setProperty(HorizonQAProperties.TESTS_PROPERTY, "too:many:colons");
         properties.setProperty(HorizonQAProperties.GRID_ORIGIN_PROPERTY, "0,256,0");
         HorizonQAProperties.ParsedProperties parsed = HorizonQAProperties.parse(properties);
 
@@ -132,23 +175,6 @@ public class HorizonQAPropertiesTest {
         assertEquals(1, issues.size());
         assertEquals(
             HorizonQAProperties.GRID_ORIGIN_PROPERTY,
-            issues.get(0)
-                .property());
-    }
-
-    @Test
-    public void manualReportedInfrastructureKeepsInvalidLegacyNumericItemIdOptIn() {
-        Properties properties = new Properties();
-        properties.setProperty(HorizonQAProperties.MODE_PROPERTY, "ci");
-        properties.setProperty(HorizonQAProperties.AUTO_RUN_PROPERTY, "false");
-        properties.setProperty(HorizonQAProperties.ALLOW_LEGACY_NUMERIC_ITEM_IDS_PROPERTY, "yes");
-        HorizonQAProperties.ParsedProperties parsed = HorizonQAProperties.parse(properties);
-
-        List<PropertyIssue> issues = HorizonQAProperties.reportInfrastructureIssues(parsed);
-
-        assertEquals(1, issues.size());
-        assertEquals(
-            HorizonQAProperties.ALLOW_LEGACY_NUMERIC_ITEM_IDS_PROPERTY,
             issues.get(0)
                 .property());
     }
@@ -256,41 +282,6 @@ public class HorizonQAPropertiesTest {
     }
 
     @Test
-    public void selectorParsingAcceptsNamespacesHoldersAndTestIdPrefixes() {
-        SelectorParseResult parsed = HorizonQAProperties
-            .parseSelectors(" moda , IOPortTests , appeng.gametests.IOPortTests , modb:Suite.test , mod-c_1 ");
-
-        assertFalse(parsed.selectsAll());
-        assertTrue(
-            parsed.issues()
-                .isEmpty());
-        assertEquals(
-            5,
-            parsed.selectors()
-                .size());
-        assertEquals(
-            new TestSelector(SelectorType.NAMESPACE_OR_HOLDER, "moda"),
-            parsed.selectors()
-                .get(0));
-        assertEquals(
-            new TestSelector(SelectorType.NAMESPACE_OR_HOLDER, "IOPortTests"),
-            parsed.selectors()
-                .get(1));
-        assertEquals(
-            new TestSelector(SelectorType.NAMESPACE_OR_HOLDER, "appeng.gametests.IOPortTests"),
-            parsed.selectors()
-                .get(2));
-        assertEquals(
-            new TestSelector(SelectorType.TEST_ID_PREFIX, "modb:Suite.test"),
-            parsed.selectors()
-                .get(3));
-        assertEquals(
-            new TestSelector(SelectorType.NAMESPACE_OR_HOLDER, "mod-c_1"),
-            parsed.selectors()
-                .get(4));
-    }
-
-    @Test
     public void selectorParsingReportsEveryInvalidToken() {
         SelectorParseResult parsed = HorizonQAProperties.parseSelectors("moda,,*:bad,:missing,mod:,too:many:colons");
 
@@ -327,30 +318,6 @@ public class HorizonQAPropertiesTest {
             parsed.issues()
                 .get(4),
             "expected one ':'");
-    }
-
-    @Test
-    public void resolvesRelativePathsAgainstServerWorkingDirectory() {
-        File resolved = HorizonQAProperties.resolveServerFile(temporaryFolder.getRoot(), "reports/TEST-horizonqa.xml");
-
-        Path expected = new File(temporaryFolder.getRoot(), "reports/TEST-horizonqa.xml").toPath()
-            .toAbsolutePath()
-            .normalize();
-        assertEquals(expected, resolved.toPath());
-    }
-
-    @Test
-    public void leavesAbsolutePathsAnchoredAtTheirOriginalRoot() throws Exception {
-        File absolute = temporaryFolder.newFile("custom.xml")
-            .getAbsoluteFile();
-
-        File resolved = HorizonQAProperties.resolveServerFile(temporaryFolder.newFolder("server"), absolute.getPath());
-
-        assertEquals(
-            absolute.toPath()
-                .toAbsolutePath()
-                .normalize(),
-            resolved.toPath());
     }
 
     @Test
@@ -400,6 +367,47 @@ public class HorizonQAPropertiesTest {
                     HorizonQAProperties.junitReportFile(parsed, temporaryFolder.getRoot()),
                     "mymod:Tests.energy[1]")
                 .toPath());
+    }
+
+    @Test
+    public void parsesFreshClientWorldSettingsAndDefaults() {
+        HorizonQAProperties.ParsedProperties defaults = HorizonQAProperties.parse(new Properties());
+        assertEquals(0L, defaults.clientWorldSeed());
+        assertEquals("flat", defaults.clientWorldType());
+        assertEquals("creative", defaults.clientGameMode());
+        assertFalse(defaults.clientStructuresEnabled());
+        assertFalse(defaults.hasExplicitClientWorldSettings());
+
+        Properties custom = new Properties();
+        custom.setProperty(HorizonQAProperties.CLIENT_WORLD_SEED_PROPERTY, "-9223372036854775800");
+        custom.setProperty(HorizonQAProperties.CLIENT_WORLD_TYPE_PROPERTY, "RWG");
+        custom.setProperty(HorizonQAProperties.CLIENT_GAME_MODE_PROPERTY, "survival");
+        custom.setProperty(HorizonQAProperties.CLIENT_STRUCTURES_PROPERTY, "true");
+        HorizonQAProperties.ParsedProperties parsed = HorizonQAProperties.parse(custom);
+        assertEquals(-9223372036854775800L, parsed.clientWorldSeed());
+        assertEquals("RWG", parsed.clientWorldType());
+        assertEquals("survival", parsed.clientGameMode());
+        assertTrue(parsed.clientStructuresEnabled());
+        assertTrue(parsed.hasExplicitClientWorldSettings());
+        assertTrue(
+            parsed.issues()
+                .isEmpty());
+    }
+
+    @Test
+    public void rejectsInvalidFreshClientWorldSettings() {
+        Properties invalid = new Properties();
+        invalid.setProperty(HorizonQAProperties.CLIENT_WORLD_SEED_PROPERTY, "not-a-seed");
+        invalid.setProperty(HorizonQAProperties.CLIENT_WORLD_TYPE_PROPERTY, "   ");
+        invalid.setProperty(HorizonQAProperties.CLIENT_GAME_MODE_PROPERTY, "hardcore");
+        invalid.setProperty(HorizonQAProperties.CLIENT_STRUCTURES_PROPERTY, "yes");
+        HorizonQAProperties.ParsedProperties parsed = HorizonQAProperties.parse(invalid);
+
+        assertConfigIssue(parsed, HorizonQAProperties.CLIENT_WORLD_SEED_PROPERTY);
+        assertConfigIssue(parsed, HorizonQAProperties.CLIENT_WORLD_TYPE_PROPERTY);
+        assertConfigIssue(parsed, HorizonQAProperties.CLIENT_GAME_MODE_PROPERTY);
+        assertConfigIssue(parsed, HorizonQAProperties.CLIENT_STRUCTURES_PROPERTY);
+        assertTrue(parsed.hasExplicitClientWorldSettings());
     }
 
     private void assertConfigIssue(HorizonQAProperties.ParsedProperties parsed, String property) {

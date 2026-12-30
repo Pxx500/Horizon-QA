@@ -5,13 +5,21 @@ description: /horizonqa subcommand reference, permissions, and export requiremen
 
 # Commands
 
-Primary command: **`/horizonqa`** (alias **`/qa`**). Requires permission level **2** (operator).
+Use `/horizonqa` or its alias `/qa` with permission level **2** (operator). The examples below use chat syntax. Commands are unavailable in `off` mode.
+
+## Command availability
+
+| Runtime | Available actions |
+|---|---|
+| Interactive | Run tests, inspect cells and edit templates with a wand |
+| Manual reported run | `run`, `runall` and `runfailed` start batches and write reports |
+| Manual lab | `close`, `pos`, `tp <namespace:template>` and `labels list` only |
 
 ## Subcommands
 
 | Subcommand  | Usage                           | Description                                                               |
 |-------------|---------------------------------|---------------------------------------------------------------------------|
-| `run`       | `/horizonqa run <testId>`       | Run a single test by full id                                              |
+| `run`       | `/horizonqa run <testId>`       | Run a single test by full ID, including any `[row]` suffix                                              |
 | `close`     | `/horizonqa close`             | Manual labs only: close the session and confirm cleanup |
 | `runall`    | `/horizonqa runall [selector]`  | Run all tests, or filter by namespace, holder class, or test-ID prefix    |
 | `runfailed` | `/horizonqa runfailed`          | Re-run failures remembered by the current mode                            |
@@ -28,9 +36,9 @@ Primary command: **`/horizonqa`** (alias **`/qa`**). Requires permission level *
 
 Tab-completion is wired for subcommands, full test ids on `run`, placed test ids on `tp`, namespaces, holder classes, holder ID prefixes, and full test IDs on `runall`, discovered template names on `load`, and label names on `labels remove`.
 
-A [manual laboratory client](../guide/client-tests.md#manual-laboratories) allows only `close`, `pos`, `tp` and `labels list`, including after the lab is closed. In a lab, `tp <namespace:template>` and its tab completion use structures placed by the open session. `pos` uses the containing or nearest lab fixture. `labels list` lists that same fixture's labels with absolute world coordinates, without requiring a wand. A closed lab has no placed fixtures.
+A [manual laboratory client](../guide/manual-labs.md) allows only `close`, `pos`, `tp` and `labels list`, including after the lab is closed. In a lab, `tp <namespace:template>` and its tab completion use structures placed by the open session. `pos` uses the containing or nearest lab fixture. `labels list` lists that same fixture's labels with absolute world coordinates, without requiring a wand. A closed lab has no placed fixtures.
 
-`runall` selectors use the same matching rules as `horizonqa.tests`:
+`runall` always uses the default prefix rules for `horizonqa.tests`. The automatic `horizonqa.selectionMode` setting has no effect on commands.
 
 - an unqualified token matches either a namespace or a holder's simple or fully qualified class name,
 - a token containing `:` matches every test ID that starts with that token.
@@ -41,19 +49,19 @@ For example, `/horizonqa runall IOPortTests` selects that holder across namespac
 `/horizonqa run <testId>` when exactly one full test ID must run.
 
 When the server starts in a non-interactive reported configuration, such as
-`-Dhorizonqa.mode=ci -Dhorizonqa.autoRun=false`, `run`, `runall`, and `runfailed` start a Reported Run and write JUnit XML
-plus status JSON after it completes. The server stays running unless `-Dhorizonqa.stopServer=true` is set.
+`-Dhorizonqa.mode=ci -Dhorizonqa.autoRun=false`, `run`, `runall`, and `runfailed` start a reported run and write JUnit XML
+plus status JSON after it completes. Both reports record `manual` as the selection mode. The server stays running unless `-Dhorizonqa.stopServer=true` is set.
 
 In normal interactive mode, those commands launch the selected tests directly for inspection. Interactive launches do not order tests by `GameTest.batch()` and do not invoke `@BeforeBatch` or `@AfterBatch`.
 
 `runfailed` is mode-sensitive:
 
 - Interactive mode reruns tests that are still marked failed in the current interactive session. A successful rerun removes a test from that set.
-- Reported mode reruns failures from the most recent Reported Run result.
+- Reported mode reruns failures from the most recent reported run result.
 
 `runthis`, `runthat`, `pos`, `clearall`, and `load` are restricted to interactive features. `tp` also depends on cells created by the interactive session and has no reported-batch cells to target.
 
-Only one test execution owner can be active at a time. If a Reported Run is active, commands that launch, relaunch, or
+Only one test execution owner can be active at a time. If a reported run is active, commands that launch, relaunch, or
 clear tests (`run`, `runall`, `runfailed`, `runthis`, `runthat`, and `clearall`) are rejected until it finishes.
 
 ## Export requirements
@@ -77,6 +85,8 @@ ItemStacks anywhere in the exported tile entity or entity data use an explicit r
 
 Coordinate labels are written into the JSON as optional `annotations.labels` entries. Tests can read them with `helper.pos("name")` for test-local coordinates or `helper.absolute("name")` for world coordinates. Missing labels are reported as infrastructure errors with type `LABEL_ERROR`.
 
+To [inspect or validate an export offline](../guide/structures.md#inspect-and-validate-offline), run `python3 -m tools.hqa_fixture inspect <path-to-json>` or `python3 -m tools.hqa_fixture validate <path-to-json>` from the Horizon-QA repository root or the unpacked [tools ZIP](../guide/client-tools.md). Both support `--json`.
+
 ## Template edit loop
 
 Use `load` when an existing template needs a quick in-world fix.
@@ -93,7 +103,7 @@ After placement, Horizon-QA sets the wand selection to the placed bounds, restor
 /qa export
 ```
 
-The export writes `horizonqastructures/machines/ebf.json` plus any `.snbt` or `.nbt` structure data under the server directory. Move the updated files back into `assets/mymod/horizonqastructures/`.
+The export writes `horizonqastructures/machines/ebf.json` plus any `.snbt` or `.nbt` structure data under the server directory. Move the updated files together to `src/main/resources/assets/mymod/horizonqastructures/machines/`. Check for [stale sidecars](../guide/structures.md#export-workflow).
 
 ### Migrating a version 1 template
 
@@ -127,19 +137,19 @@ Label names must match `[A-Za-z_][A-Za-z0-9_]*`; prefer `snake_case` names such 
 
 ## Typical workflows
 
-=== "Single test debug"
+=== "One test"
 
     ```text
     /horizonqa run horizonqaexamples:GTNHExampleTests.testTitaniumSmelting
     ```
 
-=== "Full mod suite"
+=== "Mod suite"
 
     ```text
     /horizonqa runall mymod
     ```
 
-=== "After a CI failure"
+=== "Retry failures"
 
     ```text
     /horizonqa runfailed

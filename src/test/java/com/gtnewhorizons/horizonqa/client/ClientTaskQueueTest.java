@@ -3,6 +3,10 @@ package com.gtnewhorizons.horizonqa.client;
 import static com.gtnewhorizons.horizonqa.client.ClientTaskQueue.Phase.END;
 import static org.junit.Assert.*;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -29,17 +33,21 @@ public class ClientTaskQueueTest {
     }
 
     @Test
-    public void cancellationDuringDragReleasesTheButtonOnDispatch() {
-        AtomicBoolean held = new AtomicBoolean();
-        var drag = queue.submitAsync(END, () -> {
-            held.set(true);
+    public void cancellationCleansUpOnDispatchBeforeTheNextTask() {
+        List<String> events = new ArrayList<>();
+        CompletableFuture<Boolean> gesture = queue.submitAsync(END, () -> {
+            events.add("press");
             return false;
-        }, () -> CompletableFuture.completedFuture(null), () -> held.set(false));
+        }, () -> CompletableFuture.completedFuture(events.add("complete")), () -> events.add("release"));
+        queue.submit(END, () -> events.add("next"));
+
         queue.dispatch(END);
-        drag.cancel(false);
-        assertTrue(held.get());
+        assertTrue(gesture.cancel(false));
+        assertEquals(Collections.singletonList("press"), events);
+
         queue.dispatch(END);
-        assertFalse(held.get());
+        queue.dispatch(END);
+        assertEquals(Arrays.asList("press", "release", "next"), events);
     }
 
     @Test

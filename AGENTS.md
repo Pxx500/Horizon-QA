@@ -1,5 +1,7 @@
 # Horizon-QA agent guide
 
+For a consumer test, start with the [AI assistant guide](docs/guide/ai-assistants.md). For edits to the site, examples or Markdown index, use the [documentation guide](docs/contributing/documentation.md).
+
 ## Non-negotiable constraints
 
 - Treat [the design principles](docs/contributing/principles.md) and [clean-room policy](docs/contributing/legal.md) as hard constraints. Tests exercise the real server/GT behavior: mock supply, not validation; address fixtures by labels, wait on state rather than fixed ticks, and clean every global mutation. Never consult or copy decompiled modern Minecraft code.
@@ -18,5 +20,5 @@
 ## Proving a change
 
 - Run `./gradlew build` for compilation, unit tests, Checkstyle, and Spotless across the root and `examples`; this does **not** boot Minecraft.
-- Exercise Minecraft/Forge/GT, mixin/lifecycle, or structure behavior with a focused `./gradlew :examples:runServer --mcJvmArgs=-Dhorizonqa.mode=ci --mcJvmArgs=-Dhorizonqa.tests=<exact-test-id>`. Pass every `horizonqa.*` flag through its own `--mcJvmArgs`, not bare Gradle `-D`. Interactive `/horizonqa run` bypasses batch ordering and hooks; use reported/CI mode when those matter. Some optional failing/timeout examples are intentional.
+- Exercise Minecraft/Forge/GT, mixin/lifecycle, or structure behavior with a focused `./gradlew :examples:runServer --mcJvmArgs=-Dhorizonqa.mode=ci --mcJvmArgs=-Dhorizonqa.selectionMode=exact --mcJvmArgs=-Dhorizonqa.tests=<exact-test-id>`. Pass every `horizonqa.*` flag through its own `--mcJvmArgs`, not bare Gradle `-D`. Interactive `/horizonqa run` bypasses batch ordering and hooks; use reported/CI mode when those matter. Some optional failing/timeout examples are intentional.
 - For documentation run `mkdocs build --strict`; for public API changes also run `./gradlew javadoc`.

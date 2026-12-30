@@ -5,7 +5,9 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -15,6 +17,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.audio.SoundCategory;
 import net.minecraft.client.gui.GuiMainMenu;
 import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.network.NetworkManager;
 import net.minecraft.server.integrated.IntegratedServer;
 import net.minecraft.world.WorldSettings;
@@ -25,13 +28,16 @@ import org.lwjgl.opengl.Display;
 
 import com.gtnewhorizons.horizonqa.HorizonQAMod;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties;
+import com.gtnewhorizons.horizonqa.client.live.LiveClientLifecycle;
 import com.gtnewhorizons.horizonqa.internal.FatalErrors;
 import com.gtnewhorizons.horizonqa.internal.MultiplayerFiles;
 import com.gtnewhorizons.horizonqa.internal.ReportedRun;
 import com.gtnewhorizons.horizonqa.internal.ScratchWorldMobs;
+import com.gtnewhorizons.horizonqa.live.LiveGate;
 import com.gtnewhorizons.horizonqa.report.IssueResult;
 import com.gtnewhorizons.horizonqa.report.RunReportWriter;
 import com.gtnewhorizons.horizonqa.report.RunResult;
+import com.gtnewhorizons.horizonqa.report.SelectionPreviewReporter;
 
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.Loader;
@@ -44,10 +50,15 @@ import io.netty.channel.Channel;
 public final class ClientTestRuntime {
 
     private static volatile boolean running = HorizonQAProperties.clientTestsEnabled() || MultiplayerFiles.client();
+    // The Minecraft mixin and the runtime tick handler share ownership of the main window
+    private static volatile boolean humanHandoff;
     private static volatile boolean soundEnabled = HorizonQAProperties.clientSoundEnabled();
     // Client-thread diagnostic state, released after client cleanup has drained
     private static NetworkManager startupConnection;
     private final Runnable startTests;
+    private final SelectionPreviewReporter preview;
+    private final LiveClientLifecycle live = HorizonQAProperties.isLiveMode() ? new LiveClientLifecycle() : null;
+    private int liveExitCode;
     private final MultiplayerClientRuntime lanHost = MultiplayerFiles.lanHost() ? new MultiplayerClientRuntime() : null;
     private final File stopRequest = new File(
         HorizonQAProperties.junitReportFile()
@@ -69,9 +80,34 @@ public final class ClientTestRuntime {
     private String displayedProgress;
 
     public ClientTestRuntime(Runnable startTests) {
+        this(startTests, null);
+    }
+
+    public ClientTestRuntime(Runnable startTests, SelectionPreviewReporter preview) {
+        this.preview = preview;
         this.startTests = startTests;
         soundEnabled = HorizonQAProperties.clientSoundEnabled();
         running = true;
+    }
+
+    /** Input isolation and native focus suppression must change together. */
+    public static boolean automationOwnsInput() {
+        return !humanHandoff && HorizonQAProperties.clientAutomationEnabled();
+    }
+
+    /** Switches input ownership on the client thread. */
+    public static void setHumanHandoff(boolean human) {
+        Minecraft mc = Minecraft.getMinecraft();
+        mc.setIngameNotInFocus();
+        LwjglWindow.setHumanHandoff(human);
+        if (human) {
+            LwjglInput.end();
+            LwjglInput.restoreInput();
+        } else {
+            LwjglInput.isolateInput();
+        }
+        humanHandoff = human;
+        if (!human && mc.currentScreen == null) mc.setIngameFocus();
     }
 
     /** Stops pause and focus overrides as soon as the lab leaves its scratch world. */
@@ -157,8 +193,10 @@ public final class ClientTestRuntime {
     @SubscribeEvent
     public void clientTick(TickEvent.ClientTickEvent event) {
         if (event.phase == TickEvent.Phase.START) {
-            if (finished == null && HorizonQAProperties.clientAutomationEnabled()) LwjglInput.isolateInput();
-            ClientSession.tick(ClientTaskQueue.Phase.START);
+            if (finished == null && automationOwnsInput()) LwjglInput.isolateInput();
+            if (LiveGate.isPaused()) {
+                if (automationOwnsInput()) KeyBinding.unPressAllKeys();
+            } else ClientSession.tick(ClientTaskQueue.Phase.START);
             return;
         }
         if (started == 0) started = System.nanoTime();
@@ -198,7 +236,12 @@ public final class ClientTestRuntime {
             && Loader.instance()
                 .hasReachedState(LoaderState.AVAILABLE)) {
             launched = true;
-            launchScratchWorld(mc);
+            try {
+                launchScratchWorld(mc);
+            } catch (RuntimeException | LinkageError failure) {
+                if (live == null) throw failure;
+                failStartup(ExceptionUtils.getStackTrace(failure));
+            }
             if (finished != null) return;
         }
         if (!ready && mc.thePlayer != null && mc.theWorld != null && mc.getIntegratedServer() != null) {
@@ -208,14 +251,22 @@ public final class ClientTestRuntime {
             failStartup("Integrated client/player did not become ready within 120 seconds");
         }
         if (lanHost != null && ready) lanHost.dispatch();
-        ClientSession.tick(ClientTaskQueue.Phase.END);
+        if (!LiveGate.isPaused()) ClientSession.tick(ClientTaskQueue.Phase.END);
+        if (live != null && finished == null) {
+            try {
+                live.tick(System.nanoTime());
+            } catch (RuntimeException | Error failure) {
+                FatalErrors.rethrow(failure);
+                failClient("CLIENT_CLEANUP", ExceptionUtils.getStackTrace(failure));
+            }
+        }
     }
 
     /** Publish readiness only after the first world frame, so bootstrap does not consume test or cleanup budgets */
     @SubscribeEvent
     public void renderTick(TickEvent.RenderTickEvent event) {
         if (event.phase == TickEvent.Phase.START) {
-            if (HorizonQAProperties.clientAutomationEnabled()) LwjglInput.applyPointer();
+            if (automationOwnsInput()) LwjglInput.applyPointer();
             return;
         }
         if (ready || !launched) return;
@@ -226,17 +277,30 @@ public final class ClientTestRuntime {
     private void launchScratchWorld(Minecraft mc) {
         boolean manual = !HorizonQAProperties.manualSessionId()
             .isEmpty();
-        if (!manual && (!HorizonQAProperties.isCi() || !HorizonQAProperties.autoRunTests()
-            || !HorizonQAProperties.stopServerAfterRun()
+        if (live != null && manual) {
+            failStartup("Live client tests cannot use manual sessions");
+            return;
+        }
+        boolean automatic = live == null;
+        if (!manual && (!HorizonQAProperties.isCi() || HorizonQAProperties.autoRunTests() != automatic
+            || HorizonQAProperties.stopServerAfterRun() != automatic
             || HorizonQAProperties.usesVoidWorld()
             || HorizonQAProperties.turboMultiplier() != 1)) {
-            failStartup("Client tests require CI mode, world=normal, autoRun=true, stopServer=true and turbo=1");
+            failStartup(
+                "Client tests require CI mode, world=normal, autoRun=" + automatic
+                    + ", stopServer="
+                    + automatic
+                    + " and turbo=1");
             return;
         }
         String save = "horizonqa-" + UUID.randomUUID();
         File directory = new File(mc.mcDataDir, "saves/" + save);
         boolean imported = !manual && Boolean.getBoolean("horizonqa.client.worldCopy");
         if (imported) {
+            if (HorizonQAProperties.hasExplicitClientWorldSettings()) {
+                failStartup("Fresh world settings cannot be combined with --world-save");
+                return;
+            }
             try {
                 installWorldCopy(mc, directory.toPath());
                 if (mc.getSaveLoader()
@@ -252,20 +316,75 @@ public final class ClientTestRuntime {
             failStartup("Scratch save unexpectedly exists: " + directory);
             return;
         }
+        WorldSettings settings = null;
+        if (!imported) {
+            for (HorizonQAProperties.PropertyIssue issue : HorizonQAProperties.propertyIssues()) {
+                if (isClientWorldProperty(issue.property())) {
+                    failStartup(issue.message());
+                    return;
+                }
+            }
+            try {
+                settings = resolveWorldSettings(
+                    HorizonQAProperties.clientWorldSeed(),
+                    HorizonQAProperties.clientWorldType(),
+                    HorizonQAProperties.clientGameMode(),
+                    HorizonQAProperties.clientStructuresEnabled());
+            } catch (IllegalArgumentException invalid) {
+                failStartup(invalid.getMessage());
+                return;
+            }
+        }
         if (!manual) {
             originalGuiScale = mc.gameSettings.guiScale;
             settingsChanged = true;
             mc.gameSettings.guiScale = 1;
         }
-        HorizonQAMod.LOG.info("CLIENT_TEST scratchWorld={}", directory.getAbsolutePath());
         ScratchWorldMobs.INSTANCE.register(directory);
         if (imported) {
+            HorizonQAMod.LOG.info("CLIENT_TEST scratchWorld={}", directory.getAbsolutePath());
             mc.launchIntegratedServer(save, save, null);
             return;
         }
-        WorldSettings settings = new WorldSettings(0L, WorldSettings.GameType.CREATIVE, false, false, WorldType.FLAT);
-        settings.enableCommands();
+        HorizonQAMod.LOG.info(
+            "CLIENT_TEST scratchWorld={} seed={} type={} gameMode={} structures={}",
+            directory.getAbsolutePath(),
+            HorizonQAProperties.clientWorldSeed(),
+            settings.getTerrainType()
+                .getWorldTypeName(),
+            HorizonQAProperties.clientGameMode(),
+            HorizonQAProperties.clientStructuresEnabled());
         mc.launchIntegratedServer(save, save, settings);
+    }
+
+    private static boolean isClientWorldProperty(String property) {
+        return HorizonQAProperties.CLIENT_WORLD_SEED_PROPERTY.equals(property)
+            || HorizonQAProperties.CLIENT_WORLD_TYPE_PROPERTY.equals(property)
+            || HorizonQAProperties.CLIENT_GAME_MODE_PROPERTY.equals(property)
+            || HorizonQAProperties.CLIENT_STRUCTURES_PROPERTY.equals(property);
+    }
+
+    static WorldSettings resolveWorldSettings(long seed, String worldTypeName, String gameModeName,
+        boolean structures) {
+        WorldType worldType = WorldType.parseWorldType(worldTypeName);
+        if (worldType == null) {
+            List<String> available = new ArrayList<>();
+            for (WorldType registered : WorldType.worldTypes) {
+                if (registered != null) available.add(registered.getWorldTypeName());
+            }
+            throw new IllegalArgumentException(
+                "Unknown client world type '" + worldTypeName + "' (available: " + String.join(", ", available) + ")");
+        }
+        WorldSettings.GameType gameType = switch (gameModeName) {
+            case "creative" -> WorldSettings.GameType.CREATIVE;
+            case "survival" -> WorldSettings.GameType.SURVIVAL;
+            case "adventure" -> WorldSettings.GameType.ADVENTURE;
+            default -> throw new IllegalArgumentException(
+                "Invalid client game mode '" + gameModeName + "' (expected creative, survival or adventure)");
+        };
+        WorldSettings settings = new WorldSettings(seed, gameType, structures, false, worldType);
+        settings.enableCommands();
+        return settings;
     }
 
     private static void installWorldCopy(Minecraft mc, Path destination) throws IOException {
@@ -318,22 +437,27 @@ public final class ClientTestRuntime {
             this::restoreProgressTitle,
             () -> { if (HorizonQAProperties.clientAutomationEnabled()) LwjglInput.restoreInput(); },
             () -> mc.loadWorld(null),
+            ScratchWorldMobs.INSTANCE::unregister,
             () -> {
                 if (settingsChanged) {
                     mc.gameSettings.guiScale = originalGuiScale;
                     mc.gameSettings.saveOptions();
                 }
-            },
-            mc::shutdown);
+            });
         startupConnection = null;
+        if (live != null) {
+            if (restored != finished) {
+                HorizonQAMod.LOG.error("Live client shutdown failed: {}", restored.issues());
+                liveExitCode = 2;
+            }
+            FMLCommonHandler.instance()
+                .exitJava(liveExitCode, false);
+            return;
+        }
         if (restored != finished) {
             finished = restored;
             try {
-                finished = RunReportWriter.write(
-                    restored,
-                    HorizonQAProperties.junitReportFile(),
-                    HorizonQAProperties.statusReportFile(),
-                    HorizonQAMod.LOG);
+                finished = publishFailure(preview, restored);
             } catch (RuntimeException | Error error) {
                 FatalErrors.rethrow(error);
                 HorizonQAMod.LOG.error("Could not publish client shutdown failure", error);
@@ -404,6 +528,11 @@ public final class ClientTestRuntime {
                     failClient("LAN_STARTUP", ExceptionUtils.getStackTrace(failure));
                     return;
                 }
+                if (live != null) {
+                    FatalErrors.rethrow(failure);
+                    failStartup(ExceptionUtils.getStackTrace(failure));
+                    return;
+                }
                 if (HorizonQAProperties.manualSessionId()
                     .isEmpty()) throw failure;
                 failClient("MANUAL_SETUP", ExceptionUtils.getStackTrace(failure));
@@ -428,6 +557,22 @@ public final class ClientTestRuntime {
             MultiplayerFiles.participant()
                 .resolve("ready"),
             true);
+    }
+
+    public LiveClientLifecycle liveLifecycle() {
+        return live;
+    }
+
+    /** Enqueues a per-run reset while keeping the world and automated input isolation active. */
+    public void completeLiveRun(Runnable onIdle) {
+        live.completeLiveRun(onIdle);
+    }
+
+    /** Requests the usual client shutdown without publishing a synthetic run report. */
+    public synchronized void stopLiveSession(int exitCode) {
+        if (finished != null) return;
+        liveExitCode = exitCode;
+        finish(RunResult.preRun(HorizonQAProperties.modeName(), Collections.emptyList(), ""));
     }
 
     public synchronized void finish(RunResult result) {
@@ -467,6 +612,12 @@ public final class ClientTestRuntime {
 
     private synchronized void failClient(String kind, String message) {
         if (finished != null) return;
+        if (live != null) {
+            HorizonQAMod.LOG.error("{}: {}", kind, message);
+            LiveGate.shutdown(startedTests && !"CLIENT_STARTUP".equals(kind) ? "crash" : "startup-failed", message);
+            stopLiveSession(2);
+            return;
+        }
         if (startedTests) {
             if (ReportedRun.requestAbort(message)) return;
             RunResult result = ReportedRun.lastResult();
@@ -483,15 +634,20 @@ public final class ClientTestRuntime {
             message,
             ready ? message : clientDetails(message),
             true);
-        finish(
-            RunReportWriter.write(
-                RunResult.preRun(
-                    HorizonQAProperties.modeName(),
-                    Collections.singletonList(issue),
-                    HorizonQAProperties.junitReportFile()
-                        .getPath()),
-                HorizonQAProperties.junitReportFile(),
-                HorizonQAProperties.statusReportFile(),
-                HorizonQAMod.LOG));
+        RunResult failure = RunResult.preRun(
+            HorizonQAProperties.modeName(),
+            Collections.singletonList(issue),
+            HorizonQAProperties.junitReportFile()
+                .getPath());
+        finish(publishFailure(preview, failure));
+    }
+
+    static RunResult publishFailure(SelectionPreviewReporter preview, RunResult result) {
+        if (preview != null) return preview.write(result);
+        return RunReportWriter.write(
+            result,
+            HorizonQAProperties.junitReportFile(),
+            HorizonQAProperties.statusReportFile(),
+            HorizonQAMod.LOG);
     }
 }

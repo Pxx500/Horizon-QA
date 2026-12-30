@@ -191,8 +191,14 @@ public final class MultiplayerFiles {
         public final String action;
         public final String argument;
         public final boolean captureFailure;
+        public final long barrier;
 
         public Request(String id, String action, String argument, boolean captureFailure) {
+            this(id, action, argument, captureFailure, 0);
+        }
+
+        Request(String id, String action, String argument, boolean captureFailure, long barrier) {
+            this.barrier = barrier;
             this.captureFailure = captureFailure;
             this.id = id;
             this.action = action;
@@ -220,7 +226,7 @@ public final class MultiplayerFiles {
         public Reply(String id, Throwable failure, List<String> diagnostics) {
             this.diagnostics = diagnostics;
             this.id = id;
-            Throwable cause = GameTestSequence.unwrapCompletion(failure);
+            Throwable cause = SequenceRunner.unwrapCompletion(failure);
             if (cause == null) outcome = Outcome.SUCCESS;
             else if (cause instanceof GameTestInfrastructureException) outcome = Outcome.INFRASTRUCTURE;
             else if (cause instanceof GameTestAssumptionException) outcome = Outcome.ASSUMPTION;

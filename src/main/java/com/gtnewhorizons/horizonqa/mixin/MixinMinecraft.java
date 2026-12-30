@@ -4,6 +4,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiIngameMenu;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.network.NetworkManager;
+import net.minecraft.util.MouseHelper;
 
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.lwjgl.opengl.Display;
@@ -20,6 +21,7 @@ import com.gtnewhorizons.horizonqa.client.ClientSession;
 import com.gtnewhorizons.horizonqa.client.ClientTaskQueue.Phase;
 import com.gtnewhorizons.horizonqa.client.ClientTestRuntime;
 import com.gtnewhorizons.horizonqa.client.LwjglInput;
+import com.gtnewhorizons.horizonqa.client.LwjglWindow;
 import com.gtnewhorizons.horizonqa.internal.FatalErrors;
 import com.gtnewhorizons.horizonqa.internal.MultiplayerFiles;
 import com.gtnewhorizons.horizonqa.internal.ReportedRun;
@@ -34,7 +36,15 @@ public abstract class MixinMinecraft {
     private boolean isGamePaused;
 
     @Shadow
+    private int leftClickCounter;
+
+    @Shadow
     private NetworkManager myNetworkManager;
+
+    @Inject(method = "startGame", at = @At("HEAD"))
+    private void horizonqa$prepareWindow(CallbackInfo ci) {
+        LwjglWindow.prepare();
+    }
 
     @Inject(method = "launchIntegratedServer", at = @At("RETURN"))
     private void horizonqa$recordStartupConnection(CallbackInfo ci) {
@@ -43,7 +53,6 @@ public abstract class MixinMinecraft {
 
     @Inject(method = "displayGuiScreen", at = @At("HEAD"))
     private void horizonqa$prepareScreenChange(GuiScreen requested, CallbackInfo ci) {
-        if (HorizonQAProperties.clientAutomationEnabled()) LwjglInput.screenChanging(requested);
         ClientTestRuntime.recordStartupScreenChange(requested);
         if (!ClientTestRuntime.isRunning() || !(requested instanceof GuiIngameMenu)) return;
         Minecraft mc = Minecraft.getMinecraft();
@@ -67,9 +76,32 @@ public abstract class MixinMinecraft {
                 + ExceptionUtils.getStackTrace(new Throwable("Pause screen requested")));
     }
 
+    // Forge can cancel or redirect GuiOpenEvent. Clear held input only for the screen actually being installed.
+    @WrapOperation(
+        method = "displayGuiScreen",
+        at = @At(
+            value = "FIELD",
+            target = "Lnet/minecraft/client/Minecraft;currentScreen:Lnet/minecraft/client/gui/GuiScreen;",
+            opcode = Opcodes.PUTFIELD))
+    private void horizonqa$changeScreen(Minecraft mc, GuiScreen next, Operation<Void> original) {
+        if (HorizonQAProperties.clientAutomationEnabled()) LwjglInput.screenChanging(next);
+        original.call(mc, next);
+    }
+
     @Inject(method = "setIngameFocus", at = @At("HEAD"), cancellable = true)
     private void horizonqa$leaveNativeCursorAlone(CallbackInfo ci) {
-        if (HorizonQAProperties.clientAutomationEnabled()) ci.cancel();
+        if (!ClientTestRuntime.automationOwnsInput()) return;
+        Minecraft mc = Minecraft.getMinecraft();
+        mc.inGameHasFocus = mc.currentScreen == null && mc.thePlayer != null;
+        if (mc.inGameHasFocus) leftClickCounter = 0;
+        ci.cancel();
+    }
+
+    @WrapOperation(
+        method = "setIngameNotInFocus",
+        at = @At(value = "INVOKE", target = "Lnet/minecraft/util/MouseHelper;ungrabMouseCursor()V"))
+    private void horizonqa$avoidCursorWarp(MouseHelper helper, Operation<Void> original) {
+        if (!ClientTestRuntime.automationOwnsInput()) original.call(helper);
     }
 
     @WrapOperation(
@@ -88,7 +120,7 @@ public abstract class MixinMinecraft {
 
     @WrapMethod(method = "runGameLoop")
     private void horizonqa$gameLoop(Operation<Void> original) {
-        if (!HorizonQAProperties.clientAutomationEnabled()) {
+        if (!ClientTestRuntime.automationOwnsInput()) {
             original.call();
             return;
         }

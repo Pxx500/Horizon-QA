@@ -16,11 +16,14 @@ import net.minecraft.network.NetworkManager;
 import net.minecraft.util.IChatComponent;
 
 import com.gtnewhorizons.horizonqa.HorizonQAMod;
+import com.gtnewhorizons.horizonqa.HorizonQAProperties;
 import com.gtnewhorizons.horizonqa.api.client.ClientTest;
 import com.gtnewhorizons.horizonqa.api.client.MultiplayerClient;
 import com.gtnewhorizons.horizonqa.internal.MultiplayerFiles;
 import com.gtnewhorizons.horizonqa.internal.MultiplayerFiles.Request;
+import com.gtnewhorizons.horizonqa.live.LiveParticipant;
 import com.gtnewhorizons.horizonqa.mixin.GuiDisconnectedAccessor;
+import com.gtnewhorizons.horizonqa.network.HorizonQANetwork;
 
 import cpw.mods.fml.client.FMLClientHandler;
 import cpw.mods.fml.common.FMLCommonHandler;
@@ -47,6 +50,7 @@ public final class MultiplayerClientRuntime {
     private String lastAction;
     private CompletableFuture<Void> shutdown;
     private long shutdownStarted;
+    private LiveParticipant live;
 
     @SubscribeEvent
     public void tick(TickEvent.ClientTickEvent event) {
@@ -56,10 +60,13 @@ public final class MultiplayerClientRuntime {
             return;
         }
         Minecraft mc = Minecraft.getMinecraft();
-        if (Files.isRegularFile(
-            MultiplayerFiles.directory()
-                .resolve("stop"))) {
+        boolean connected = playConnection != null && playConnection.isChannelOpen();
+        if (shutdown != null || (live != null && !live.tick(connected, session != null))
+            || Files.isRegularFile(
+                MultiplayerFiles.directory()
+                    .resolve("stop"))) {
             if (shutdown == null) {
+                if (live != null) live.close();
                 shutdown = ClientSession.closeActive();
                 shutdownStarted = System.nanoTime();
             }
@@ -67,8 +74,7 @@ public final class MultiplayerClientRuntime {
             Throwable failure = ClientTestRuntime.shutdownFailures(
                 () -> ClientTestRuntime.finishSession(shutdown),
                 LwjglInput::restoreInput,
-                () -> mc.loadWorld(null),
-                mc::shutdown);
+                () -> mc.loadWorld(null));
             if (failure != null) HorizonQAMod.LOG.error("Multiplayer client shutdown failed", failure);
             FMLCommonHandler.instance()
                 .exitJava(failure == null ? 0 : 2, false);
@@ -149,8 +155,10 @@ public final class MultiplayerClientRuntime {
         if (playConnection == null && loginAttempts > 0 && mc.theWorld != null && mc.thePlayer != null) {
             playConnection = mc.getNetHandler()
                 .getNetworkManager();
-            if (reconnecting == null) MultiplayerFiles.publish(directory.resolve("ready"), true);
-            else {
+            if (reconnecting == null) {
+                if (HorizonQAProperties.isLiveMode()) live = LiveParticipant.open();
+                MultiplayerFiles.publish(directory.resolve("ready"), true);
+            } else {
                 inbox.reply(reconnecting, null, java.util.Collections.emptyList());
                 reconnecting = null;
             }
@@ -160,6 +168,17 @@ public final class MultiplayerClientRuntime {
     private void disconnected(String reason) {
         Path marker = directory.resolve("disconnected");
         if (!Files.isRegularFile(marker)) MultiplayerFiles.publish(marker, reason);
+    }
+
+    private static CompletionStage<?> action(ClientTest participant, Request request) {
+        if (request.barrier == 0) return MultiplayerClient.dispatch(participant, request.action, request.argument);
+        NetworkManager connection = Minecraft.getMinecraft()
+            .getNetHandler()
+            .getNetworkManager();
+        HorizonQANetwork.Barrier.mark(connection, request.barrier);
+        return MultiplayerClient.dispatch(participant, request.action, request.argument)
+            .thenCompose(
+                unused -> participant.run(client -> HorizonQANetwork.Barrier.mark(connection, -request.barrier)));
     }
 
     void dispatch() {
@@ -195,7 +214,7 @@ public final class MultiplayerClientRuntime {
                 lastAction = null;
             } else {
                 lastAction = request.action;
-                work = MultiplayerClient.dispatch(session, request.action, request.argument);
+                work = action(session, request);
             }
             inbox.respond(request, work, diagnostics);
         } catch (RuntimeException | AssertionError failure) {

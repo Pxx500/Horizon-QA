@@ -1,8 +1,10 @@
 package com.gtnewhorizons.horizonqa;
 
+import java.io.File;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 import net.minecraft.entity.player.EntityPlayerMP;
@@ -11,6 +13,7 @@ import net.minecraft.world.WorldServer;
 import net.minecraftforge.common.ForgeChunkManager;
 import net.minecraftforge.common.MinecraftForge;
 
+import com.gtnewhorizons.horizonqa.HorizonQAProperties.ParsedProperties;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties.PropertyIssue;
 import com.gtnewhorizons.horizonqa.api.ManualSession;
 import com.gtnewhorizons.horizonqa.command.HorizonQACommand;
@@ -25,9 +28,13 @@ import com.gtnewhorizons.horizonqa.internal.MultiplayerRun;
 import com.gtnewhorizons.horizonqa.internal.ReportedRun;
 import com.gtnewhorizons.horizonqa.internal.ScratchWorldMobs;
 import com.gtnewhorizons.horizonqa.item.ItemHorizonWand;
+import com.gtnewhorizons.horizonqa.live.LiveClient;
+import com.gtnewhorizons.horizonqa.live.LiveGate;
+import com.gtnewhorizons.horizonqa.live.LiveSession;
 import com.gtnewhorizons.horizonqa.network.HorizonQANetwork;
 import com.gtnewhorizons.horizonqa.report.IssueResult;
 import com.gtnewhorizons.horizonqa.report.RunResult;
+import com.gtnewhorizons.horizonqa.report.SelectionPreviewReporter;
 import com.gtnewhorizons.horizonqa.visual.SelectionBoxRenderer;
 import com.gtnewhorizons.horizonqa.world.GameTestWorldType;
 
@@ -42,7 +49,26 @@ import cpw.mods.fml.common.registry.GameRegistry;
 
 public class CommonProxy {
 
+    private final ParsedProperties options;
+    final SelectionPreviewReporter preview;
     private ASMDataTable asmData;
+
+    public CommonProxy() {
+        this(HorizonQAProperties.parsed());
+    }
+
+    CommonProxy(ParsedProperties options) {
+        this.options = options;
+        File workingDirectory = new File(System.getProperty("user.dir", "."));
+        preview = options.preview()
+            ? new SelectionPreviewReporter(
+                options.selectionMode(),
+                options.clientTests(),
+                options.previewReportFile(),
+                HorizonQAProperties.junitReportFile(options, workingDirectory),
+                HorizonQAProperties.statusReportFile(options, workingDirectory))
+            : null;
+    }
 
     public void preInit(FMLPreInitializationEvent event) {
         Config.synchronizeConfiguration(event.getSuggestedConfigurationFile());
@@ -61,7 +87,11 @@ public class CommonProxy {
             HorizonQAProperties.interactiveFeaturesEnabled());
         if (HorizonQAProperties.hasModeError()) {
             HorizonQAMod.LOG.error(HorizonQAProperties.modeError());
-        } else if (!HorizonQAProperties.autoRunTests()) {
+        } else if (!options.autoRunTests()) {
+            if (preview != null && !options.clientTests()) {
+                HorizonQAMod.LOG.warn(
+                    "Selection preview requires automatic startup. Use -Dhorizonqa.mode=ci or -Dhorizonqa.autoRun=true in interactive mode.");
+            }
             logNonFatalPropertyIssues();
         }
         if (HorizonQAProperties.allowLegacyNumericItemIds()) {
@@ -107,42 +137,58 @@ public class CommonProxy {
                 .register(new MultiplayerRun(() -> startTests(null)));
             return;
         }
-        if (!HorizonQAProperties.manualSessionId()
-            .isEmpty() && FMLCommonHandler.instance()
-                .getSide()
-                .isClient()) {
+        if (HorizonQAProperties.isLiveMode() && !isClientLiveMode()) {
+            startTests(event);
+            return;
+        }
+        String laboratory = HorizonQAProperties.manualSessionId();
+        if (!laboratory.isEmpty() && FMLCommonHandler.instance()
+            .getSide()
+            .isClient()) {
             if (ScratchWorldMobs.INSTANCE.isRegistered()) {
                 event.registerServerCommand(new HorizonQACommand(GameTestCatalog.empty()));
             }
             return;
         }
-        if (HorizonQAProperties.clientTestsEnabled()) {
+        if (options.clientTests() || !laboratory.isEmpty()) {
             if (FMLCommonHandler.instance()
                 .getSide()
                 .isServer()) {
-                String laboratory = HorizonQAProperties.manualSessionId();
                 String property = laboratory.isEmpty() ? "horizonqa.client" : "horizonqa.manualSession";
-                ReportedRun
-                    .configurationFailure(
-                        () -> java.util.Collections.singletonList(
-                            new IssueResult(
-                                "client:dedicatedServer",
-                                "CLIENT_UNAVAILABLE",
-                                property,
-                                "startup",
-                                property + " requires an integrated client",
-                                property + "=" + (laboratory.isEmpty() ? "true" : laboratory),
-                                true)))
-                    .start();
+                startupFailure(
+                    Collections.singletonList(
+                        new IssueResult(
+                            "client:dedicatedServer",
+                            "CLIENT_UNAVAILABLE",
+                            property,
+                            "startup",
+                            property + " requires an integrated client",
+                            property + "=" + (laboratory.isEmpty() ? "true" : laboratory),
+                            true)));
             }
             return;
         }
         startTests(event);
     }
 
+    private void startupFailure(List<IssueResult> issues) {
+        if (preview == null) {
+            ReportedRun.configurationFailure(() -> issues)
+                .start();
+            return;
+        }
+        publishPreview(issues);
+    }
+
+    private void publishPreview(List<IssueResult> issues) {
+        RunResult result = preview.write(RunResult.preRun("preview", issues, ""));
+        if (options.stopServerAfterRun() || options.modeIssue() != null) finishRun(result);
+    }
+
     protected void startTests(FMLServerStartingEvent event) {
         String laboratory = HorizonQAProperties.manualSessionId();
-        if (!laboratory.isEmpty()) {
+        boolean live = HorizonQAProperties.isLiveMode();
+        if (!live && !laboratory.isEmpty()) {
             Method setup = GameTestRegistry.findManualSetup(asmData, laboratory);
             EntityPlayerMP player = (EntityPlayerMP) MinecraftServer.getServer()
                 .getConfigurationManager().playerEntityList.get(0);
@@ -162,12 +208,13 @@ public class CommonProxy {
             return;
         }
         ReportedRun.clearLastResult();
-        if (HorizonQAProperties.hasModeError()) {
-            ReportedRun.configurationFailure(CommonProxy::ciConfigurationIssues)
-                .start();
-            return;
+        if (!live) {
+            if (options.modeIssue() != null) {
+                startupFailure(ciConfigurationIssues());
+                return;
+            }
+            if (options.mode() == HorizonQAProperties.Mode.OFF) return;
         }
-        if (HorizonQAProperties.isOff()) return;
 
         InteractiveTestSession.reset();
 
@@ -175,34 +222,40 @@ public class CommonProxy {
         GameTestCatalog catalog = GameTestRegistry.discoverTests(asmData);
         if (event != null) event.registerServerCommand(new HorizonQACommand(catalog));
 
-        if (!HorizonQAProperties.autoRunTests()) return;
+        if (live) LiveSession.open(catalog);
+        else if (options.autoRunTests()) startAutomaticTests(catalog);
+    }
 
-        GameTestSelection selection = catalog
-            .select(HorizonQAProperties.selectsAllTests(), HorizonQAProperties.testSelectors());
+    void startAutomaticTests(GameTestCatalog catalog) {
+        List<IssueResult> issues = ciConfigurationIssues();
+        GameTestSelection selection = issues.isEmpty()
+            ? catalog.select(options.selectsAllTests(), options.testSelectors())
+            : GameTestSelection.empty();
         List<SelectionIssue> infrastructureIssues = new ArrayList<>(selection.infrastructureIssues());
         if (selection.selectedTests()
             .isEmpty() && infrastructureIssues.isEmpty()
-            && (HorizonQAProperties.clientTestsEnabled() || !HorizonQAProperties.allowNoTests())) {
-            infrastructureIssues.add(
-                GameTestSelection
-                    .noSelectedTests(HorizonQAProperties.selectsAllTests(), HorizonQAProperties.rawTests()));
+            && issues.isEmpty()
+            && (options.clientTests() || !options.allowNoTests())) {
+            infrastructureIssues.add(GameTestSelection.noSelectedTests(options.selectsAllTests(), options.rawTests()));
         }
-        logSelectionIssues(infrastructureIssues);
-        List<IssueResult> issues = toIssueResults(infrastructureIssues);
+        if (preview == null) logSelectionIssues(infrastructureIssues);
+        for (SelectionIssue issue : infrastructureIssues) issues.add(IssueResult.selection(issue));
+
+        if (preview != null) {
+            preview.describe(catalog, selection);
+            publishPreview(issues);
+            return;
+        }
 
         if (selection.selectedTests()
             .isEmpty()) {
-            if (infrastructureIssues.isEmpty()) {
+            if (issues.isEmpty()) {
                 HorizonQAMod.LOG.warn("No tests found. Nothing to run.");
             } else {
                 HorizonQAMod.LOG.error("No selected valid tests. Nothing to run.");
             }
         }
-        ReportedRun.StartStatus status = new ReportedRun(
-            catalog,
-            selection.selectedTests(),
-            issues,
-            CommonProxy::ciConfigurationIssues).start();
+        ReportedRun.StartStatus status = new ReportedRun(catalog, selection.selectedTests(), issues).start();
         if (status == ReportedRun.StartStatus.ALREADY_ACTIVE) {
             HorizonQAMod.LOG.error("Could not start automatic reported run because execution is already active.");
         } else if (status == ReportedRun.StartStatus.STARTED) {
@@ -214,6 +267,8 @@ public class CommonProxy {
     }
 
     public void serverStopping(FMLServerStoppingEvent event) {
+        LiveGate.shutdown("server-stopped", null);
+        MultiplayerRun.shutdown();
         boolean reportedRunReleasedChunks = ReportedRun.shutdown();
         if (reportedRunReleasedChunks && HorizonQAProperties.clientTestsEnabled()) {
             finishRun(ReportedRun.lastResult());
@@ -224,10 +279,31 @@ public class CommonProxy {
         ReportedRun.clearLastResult();
     }
 
-    private static List<IssueResult> ciConfigurationIssues() {
-        List<PropertyIssue> issues = HorizonQAProperties.ciInfrastructureIssues();
-        logInfrastructureIssues(issues);
+    private List<IssueResult> ciConfigurationIssues() {
+        List<PropertyIssue> issues = options.automaticIssues();
+        if (preview == null) logInfrastructureIssues(issues);
         return toPropertyIssueResults(issues);
+    }
+
+    /** Whether the integrated client owns live startup and shutdown. */
+    public boolean isClientLiveMode() {
+        return false;
+    }
+
+    /** Returns the live client bridge only on the integrated runtime. */
+    public LiveClient liveClient() {
+        throw new UnsupportedOperationException("Requires an integrated live client");
+    }
+
+    /** Signals when the physical side has finished its per-run cleanup. */
+    public void completeLiveRun(Runnable onIdle) {
+        onIdle.run();
+    }
+
+    /** Stops the runtime after the live mailbox has closed. */
+    public void stopLiveRuntime(int exitCode) {
+        MinecraftServer.getServer()
+            .initiateShutdown();
     }
 
     /** Completes a reported run using the shutdown policy for this physical side */
@@ -257,14 +333,6 @@ public class CommonProxy {
                 HorizonQAProperties.TESTS_PROPERTY,
                 issue.message());
         }
-    }
-
-    private static List<IssueResult> toIssueResults(List<SelectionIssue> issues) {
-        List<IssueResult> results = new ArrayList<>();
-        for (SelectionIssue issue : issues) {
-            results.add(IssueResult.selection(issue));
-        }
-        return results;
     }
 
     private static List<IssueResult> toPropertyIssueResults(List<PropertyIssue> issues) {
