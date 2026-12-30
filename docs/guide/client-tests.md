@@ -215,7 +215,7 @@ After Forge finishes loading, the client starts a fresh, flat creative save name
 
 ### Display and controls
 
-HQA requests GUI scale 1 and restores the original scale on orderly shutdown. Use the actual screen dimensions for targets. World ticks continue in menus and while the window is inactive. HQA suppresses automatic focus-loss pause and native cursor grabbing. A minimized window can still stop rendering. For focus-sensitive widgets under Xvfb, check focus and the window manager.
+HQA requests GUI scale 1 for automated tests, reapplies it whenever Minecraft reloads options, and restores the original scale on orderly shutdown. Use the actual screen dimensions for targets. World ticks continue in menus and while the window is inactive. HQA suppresses automatic focus-loss pause and native cursor grabbing. A minimized window can still stop rendering. For focus-sensitive widgets under Xvfb, check focus and the window manager.
 
 Physical keyboard and mouse events are filtered from game input during automation. Synthetic events still use normal game handlers. Operating system shortcuts and window controls remain available.
 

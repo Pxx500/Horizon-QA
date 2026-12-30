@@ -107,7 +107,7 @@ public final class MultiplayerClientRuntime {
             && Files.isRegularFile(
                 MultiplayerFiles.directory()
                     .resolve("server-ready"))) {
-            mc.gameSettings.guiScale = 1;
+            ClientTestRuntime.enableTestGuiScale(mc.gameSettings);
             FMLClientHandler.instance()
                 .setupServerList();
             connect();

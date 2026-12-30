@@ -10,6 +10,7 @@ import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.gui.GuiSlot;
 import net.minecraft.client.gui.inventory.GuiChest;
 import net.minecraft.client.renderer.Tessellator;
+import net.minecraft.client.settings.GameSettings;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.entity.player.InventoryPlayer;
 import net.minecraft.init.Items;
@@ -43,6 +44,26 @@ public final class ClientClickTests {
         .point("second visible row", w -> w.screen(ListScreen.class).secondRow, w -> true);
 
     private ClientClickTests() {}
+
+    @GameTest(timeoutTicks = 400)
+    public static void keepsGuiScaleAfterOptionsReload(GameTestHelper helper) {
+        ClientTest.scenario(helper)
+            .client("reload options saved at GUI scale 2", c -> {
+                GameSettings settings = Minecraft.getMinecraft().gameSettings;
+                int previous = settings.guiScale;
+                c.afterTest(() -> {
+                    settings.guiScale = previous;
+                    settings.saveOptions();
+                });
+                settings.guiScale = 2;
+                settings.saveOptions();
+                settings.guiScale = 1;
+                settings.loadOptions();
+                if (settings.guiScale != 1)
+                    throw new AssertionError("Expected GUI scale 1 after reload, got " + settings.guiScale);
+            })
+            .succeed();
+    }
 
     @GameTest(timeoutTicks = 400)
     public static void selectsSecondRow(GameTestHelper helper) {
