@@ -124,6 +124,17 @@ jobs:
           grep -q 'IllegalArgumentException: primary lab cleanup failure' "$lab/launch.log"
           grep -q 'Suppressed: java.lang.IllegalStateException: suppressed lab cleanup failure' "$lab/launch.log"
           grep -q LAB_LIFECYCLE_PASSED "$lab/launch.log"
+          test "$(cat "$lab/manual-session-ready")" = 'horizonqaexamples:ChickenLab.prepare'
+          # -version exits successfully before Minecraft can start
+          early="$PWD/build/early-lab"
+          mkdir -p "$early"
+          if ./gradlew --no-configuration-cache -I scripts/client-test-isolation.init.gradle \
+              -PhorizonQaClientTask=:examples:runClient "-PhorizonQaClientReportDir=$early" "-PrunDir=$early/game" \
+              :examples:runClient --mcJvmArgs=-Dhorizonqa.manualSession=horizonqaexamples:ChickenLab.prepare \
+              --mcJvmArgs=-version > "$early/launch.log" 2>&1; then
+            exit 1
+          fi
+          grep -Fq 'Client exited before manual session horizonqaexamples:ChickenLab.prepare became ready' "$early/launch.log"
       - name: Verify the chest scenario with direct and shared client launches
         if: github.event_name == 'workflow_dispatch'
         env:
