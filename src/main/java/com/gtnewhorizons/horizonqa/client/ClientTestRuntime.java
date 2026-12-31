@@ -128,16 +128,14 @@ public final class ClientTestRuntime {
 
     /** Effective automated-test or manual-lab audio level. Saving options retains the configured value. */
     public static float soundLevel(SoundCategory category, float configuredLevel) {
+        // Automated clients still apply sound levels during teardown after finish() clears running
+        if (HorizonQAProperties.clientAutomationEnabled()) return soundEnabled ? configuredLevel : 0.0F;
         if (!running) return configuredLevel;
-        if (!HorizonQAProperties.manualSessionId()
-            .isEmpty()) {
-            return switch (category) {
-                case MUSIC, WEATHER, MOBS, ANIMALS -> 0.0F;
-                case MASTER, BLOCKS -> 0.5F;
-                default -> configuredLevel;
-            };
-        }
-        return soundEnabled ? configuredLevel : 0.0F;
+        return switch (category) {
+            case MUSIC, WEATHER, MOBS, ANIMALS -> 0.0F;
+            case MASTER, BLOCKS -> 0.5F;
+            default -> configuredLevel;
+        };
     }
 
     /** Internal client-thread override. Saved volume settings remain unchanged */
