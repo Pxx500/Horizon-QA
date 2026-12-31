@@ -1,8 +1,11 @@
 package com.gtnewhorizons.horizonqa;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -32,6 +35,7 @@ import com.gtnewhorizons.horizonqa.live.LiveClient;
 import com.gtnewhorizons.horizonqa.live.LiveGate;
 import com.gtnewhorizons.horizonqa.live.LiveSession;
 import com.gtnewhorizons.horizonqa.network.HorizonQANetwork;
+import com.gtnewhorizons.horizonqa.report.AtomicReportWriter;
 import com.gtnewhorizons.horizonqa.report.IssueResult;
 import com.gtnewhorizons.horizonqa.report.RunResult;
 import com.gtnewhorizons.horizonqa.report.SelectionPreviewReporter;
@@ -204,6 +208,14 @@ public class CommonProxy {
                     throw new IllegalStateException("Manual laboratory setup is inaccessible", failure);
                 }
             });
+            String readyFile = System.getProperty("horizonqa.manualReadyFile");
+            if (readyFile != null) {
+                try {
+                    AtomicReportWriter.writeNew(Paths.get(readyFile), laboratory);
+                } catch (IOException failure) {
+                    throw new UncheckedIOException("Cannot publish manual session readiness to " + readyFile, failure);
+                }
+            }
             HorizonQAMod.LOG.info("MANUAL_SESSION_READY {}", laboratory);
             return;
         }

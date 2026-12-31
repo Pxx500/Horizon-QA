@@ -166,6 +166,11 @@ gradle.projectsEvaluated {
             }
         }
     }
+    def labReady = new File(reportPath, 'manual-session-ready').absoluteFile
+    def lab = clientTask.cmdlineJvmArgs.map { args ->
+        def prefix = '-Dhorizonqa.manualSession='
+        args.reverse().find { it.startsWith(prefix) }?.substring(prefix.length())?.trim() ?: ''
+    }.orElse('')
     def services = gradle.rootProject.objects.newInstance(ClientIsolationServices)
     clientTask.doFirst { task ->
         // Dependencies have finished. Resolve before replacing the collection so their build ordering is retained
@@ -225,6 +230,10 @@ gradle.projectsEvaluated {
         task.workingDir = gameDirectory
         java.nio.file.Files.createDirectories(task.workingDir.toPath())
         if (client) {
+            if (lab.get()) {
+                if (labReady.exists()) throw new GradleException("Lab readiness file already exists: " + labReady)
+                task.systemProperty('horizonqa.manualReadyFile', labReady.path)
+            }
             File options = new File(task.workingDir, 'options.txt')
             if (!options.exists()) {
                 options.setText('soundCategory_master:0.5\nsoundCategory_music:0.0\nsoundCategory_weather:0.0\n', 'UTF-8')
@@ -242,5 +251,11 @@ gradle.projectsEvaluated {
         }
         // The supervisor can let another build prepare now that this launch owns its project outputs
         java.nio.file.Files.createFile(new File(reportPath, 'client-classpath-ready').toPath())
+    }
+    if (client) clientTask.doLast {
+        def session = lab.get()
+        if (session && (!labReady.isFile() || labReady.getText('UTF-8') != session)) {
+            throw new GradleException("Client exited before manual session " + session + " became ready. Check " + new File(gameDirectory, 'logs'))
+        }
     }
 }

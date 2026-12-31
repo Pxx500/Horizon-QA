@@ -216,3 +216,7 @@ Unset by default. Opens a live test session in a fresh directory in CI mode. Set
 ## `horizonqa.manualSession`
 
 Select a public static `@ManualSession.Setup` method by `namespace:Holder.method` in an integrated client. For example, pass `--mcJvmArgs=-Dhorizonqa.manualSession=mymod:WorkshopLab.prepare` to the client task. The selector starts a manually controlled laboratory without an automated verdict or execution timeout. It takes precedence over automatic client execution. A dedicated server reports the invalid client-only property and exits with infrastructure code 2. See [manual laboratories](../guide/manual-labs.md) for setup, ownership and cleanup.
+
+## `horizonqa.manualReadyFile`
+
+Reserved for the isolation script. It sets this path to `manual-session-ready` in the lab report directory. After setup returns successfully, HQA creates the file with the selected lab ID in UTF-8. The launcher rejects an existing file before startup and checks the ID on normal exit.

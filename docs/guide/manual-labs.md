@@ -46,6 +46,8 @@ The examples project uses `-Dhorizonqaexamples.checkLab=true` only for its dispo
 
 A lab creates a fresh flat creative scratch world and waits for the player and the first rendered world frame before setup. Startup still has a readiness deadline. The completed setup itself does not start a timed automated run.
 
+With `scripts/client-test-isolation.init.gradle`, a lab selected through `--mcJvmArgs` must finish setup before the client exits. The launcher checks for `manual-session-ready` in the report directory. If you close the client during startup or it crashes before setup completes, Gradle fails even if the client returns exit code 0. Check `game/logs` and `game/crash-reports` in that directory. The file confirms startup only. Direct launches without the isolation script do not perform this check.
+
 Do not launch labs through `runClientTests`, which owns a finite automated CI run and its deadline. `--keep-runtime-files` preserves files and does not enable manual control. Direct lab launches and their scratch saves are caller-managed.
 
 ## Session ownership and cleanup
