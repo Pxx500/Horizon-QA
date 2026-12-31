@@ -51,8 +51,14 @@ public class HorizonQAPropertiesTest {
             HorizonQAProperties.parse(p)
                 .clientWindowMode());
         p.setProperty(HorizonQAProperties.CLIENT_PROPERTY, "true");
+        p.setProperty("os.name", "Linux");
         assertEquals(
             HorizonQAProperties.WindowMode.HIDDEN,
+            HorizonQAProperties.parse(p)
+                .clientWindowMode());
+        p.setProperty("os.name", "Windows 11");
+        assertEquals(
+            HorizonQAProperties.WindowMode.BACKGROUND,
             HorizonQAProperties.parse(p)
                 .clientWindowMode());
         p.setProperty(HorizonQAProperties.MANUAL_SESSION_PROPERTY, "test:Lab.demo");

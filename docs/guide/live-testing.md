@@ -32,7 +32,7 @@ python /path/to/unpacked/tools/hqa-live.py run --session-dir build/live-client -
 python /path/to/unpacked/tools/hqa-live.py stop --session-dir build/live-client
 ```
 
-Automated SDL clients default to `--window-mode hidden`. The launcher requests a 1280×720 framebuffer. The main window stays hidden and cannot take focus, while rendering, resizing and input remain available. Use `--window-mode normal` to watch a run. This option requires `--client` or `--players`, persists in `cli-state.json` for restart and leaves LWJGL 2 windows unchanged. For direct launches, see [the client window property](../reference/jvm-flags.md#horizonqaclientwindow).
+The launcher requests a 1280×720 framebuffer. On Windows, automated SDL clients open [behind other windows](client-tests.md#window-behavior) with a taskbar button. Elsewhere they default to `--window-mode hidden`. Rendering, resizing and automated input work in both cases. Pass `--window-mode hidden` to remove the taskbar button or `--window-mode normal` to open the window in front. This option requires `--client` or `--players`, persists in `cli-state.json` for restart and leaves LWJGL 2 windows unchanged. For direct launches, see [the client window property](../reference/jvm-flags.md#horizonqaclientwindow).
 
 Inside a [client scenario](client-input.md#aiming-and-holding-controls), use `lookAt(helper.pos("target"))` to aim at a labeled block and `hold(settings -> settings.keyBindAttack, 25)` to hold the configured attack control. Assert the resulting block state separately.
 
@@ -96,7 +96,7 @@ The next caller signals abandoned launches to stop and replaces a closed, dead, 
 
 ## Live multiplayer
 
-Use `--players` with at least two distinct usernames to keep a dedicated server and hidden clients running. Each participant has its own game directory, agent and mailbox under `clients/<name>/`. The server opens its mailbox after all clients have joined and rendered the world.
+Use `--players` with at least two distinct usernames to keep a dedicated server and clients running. Each participant has its own game directory, agent and mailbox under `clients/<name>/`. The server opens its mailbox after all clients have joined and rendered the world.
 
 ```sh
 python tools/hqa-live.py start --session-dir build/live-mp --accept-eula --players Alice,Bob \
@@ -192,7 +192,7 @@ The comparison covers block names, metadata and tile entity classes, main invent
 
 ## Hand control to a player
 
-Use `handoff` from `IDLE`, `PAUSED` or `HELD` once the run has finished. A paused test still counts as active. The server resumes ticking and `status` reports `HANDOFF`. Handoff shows and restores a hidden game window. Click it to move and open machines. Held cells remain loaded and can change, so use the saved `failure-state.json` for the original failure. You can still use `inspect`, `command`, `status` and `stop`.
+Use `handoff` from `IDLE`, `PAUSED` or `HELD` once the run has finished. A paused test still counts as active. The server resumes ticking and `status` reports `HANDOFF`. Handoff brings the game window to the front. Click it to move and open machines. Held cells remain loaded and can change, so use the saved `failure-state.json` for the original failure. You can still use `inspect`, `command`, `status` and `stop`.
 
 `reclaim` restores the configured window mode and automated input, closes the screen, sweeps held cells, releases their chunk tickets and restores the player's launch state before returning to `IDLE`. The reply reports `data.releasedCells`. Reclaim before using `run`, `pause`, `resume`, `step` or `release`. Reclaiming outside `HANDOFF` returns `INVALID_STATE`.
 

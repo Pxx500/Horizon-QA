@@ -64,13 +64,18 @@ public final class HorizonQAProperties {
         return MultiplayerFiles.client() || clientTestsEnabled() && manualSessionId().isEmpty();
     }
 
-    /** Initial SDL window state. Automated clients start hidden unless explicitly configured. */
+    /**
+     * Initial SDL window state. Automated clients start in the background on Windows and hidden elsewhere unless
+     * explicitly configured
+     */
     public static WindowMode clientWindowMode() {
         return PARSED.clientWindowMode();
     }
 
     public enum WindowMode {
         NORMAL,
+        /** Windows default for automated clients. Shows a taskbar button without activating the window. */
+        BACKGROUND,
         HIDDEN
     }
 
@@ -439,7 +444,10 @@ public final class HorizonQAProperties {
         boolean manual = !manualSessionId(properties.getProperty(MANUAL_SESSION_PROPERTY)).isEmpty();
         boolean integrated = client.value() || manual;
         boolean automated = !manual && (client.value() || MultiplayerFiles.client());
-        WindowMode window = parseWindowMode(properties.getProperty(CLIENT_WINDOW_PROPERTY), automated, issues);
+        WindowMode window = parseWindowMode(
+            properties.getProperty(CLIENT_WINDOW_PROPERTY),
+            defaultWindowMode(automated, properties.getProperty("os.name")),
+            issues);
         WorldPolicy defaultWorld = mode.mode() == Mode.CI && !integrated ? WorldPolicy.VOID : WorldPolicy.NORMAL;
         WorldPolicyParseResult world = parseWorldPolicy(rawWorld, defaultWorld);
         if (world.issue() != null) {
@@ -705,7 +713,12 @@ public final class HorizonQAProperties {
         return value;
     }
 
-    private static WindowMode parseWindowMode(String raw, boolean automated, List<PropertyIssue> issues) {
+    private static WindowMode defaultWindowMode(boolean automated, String osName) {
+        if (!automated) return WindowMode.NORMAL;
+        return osName != null && osName.startsWith("Windows") ? WindowMode.BACKGROUND : WindowMode.HIDDEN;
+    }
+
+    private static WindowMode parseWindowMode(String raw, WindowMode defaultMode, List<PropertyIssue> issues) {
         if (raw != null) {
             switch (raw) {
                 case "normal" -> {
@@ -725,7 +738,7 @@ public final class HorizonQAProperties {
                         + " (expected one of: normal, hidden)",
                     true));
         }
-        return automated ? WindowMode.HIDDEN : WindowMode.NORMAL;
+        return defaultMode;
     }
 
     private static String parseClientGameMode(String raw, List<PropertyIssue> issues) {

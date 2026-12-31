@@ -205,7 +205,15 @@ Click once, then wait for the resulting state in a separate step. Async waits re
 
 ## Automated session behavior
 
-Automated SDL clients default to `hidden`, which keeps the main window invisible and non-focusable while preserving the framebuffer. Manual labs default to `normal`. To watch the run, set [`horizonqa.client.window`](../reference/jvm-flags.md#horizonqaclientwindow) to `normal`. Automated clients keep logical game focus while playing and clear it for GUIs. They leave the native cursor alone and ignore physical mouse movement when aiming.
+Automated clients keep logical game focus while playing and clear it for GUIs. They leave the native cursor alone and ignore physical mouse movement when aiming.
+
+### Window behavior
+
+On Windows, automated SDL clients open behind other windows. They have a taskbar button but do not take focus at startup, when a GUI opens or when the window is resized. Click the taskbar button to watch. The game continues to ignore physical keyboard and mouse input.
+
+While watching, do not resize or minimize the window. Clicking the taskbar button of the active window minimizes it. Resizing changes the framebuffer. Minimizing breaks window resizing and reading back rendered pixels. Click another window to leave the client running.
+
+On other systems, automated SDL clients default to `hidden`, which keeps the window invisible and unfocusable while preserving the framebuffer. Manual labs default to `normal`. Set [`horizonqa.client.window`](../reference/jvm-flags.md#horizonqaclientwindow) to choose `hidden` or `normal` explicitly.
 
 ### World and startup
 

@@ -199,9 +199,9 @@ Set by [`runClientTests --world-save`](../guide/client-tools.md#start-from-a-sav
 
 ## `horizonqa.client.window`
 
-Accepts `hidden` or `normal`. Automated clients, including live clients, default to `hidden`. Manual labs and ordinary clients default to `normal`.
+Accepts `hidden` or `normal`. When unset, automated clients, including live clients, open [behind other windows](../guide/client-tests.md#window-behavior) on Windows and use `hidden` elsewhere. Manual labs and ordinary clients default to `normal`.
 
-On lwjgl3ify, `hidden` creates the main SDL window hidden and unfocusable so it retains a drawable framebuffer. `normal` keeps the standard window behavior. LWJGL 2 ignores the window mode. The mode does not change automated input isolation. Use `--mcJvmArgs=-Dhorizonqa.client.window=normal` to watch an automated run.
+On lwjgl3ify, `hidden` keeps the main SDL window invisible and unfocusable while retaining a drawable framebuffer. lwjgl3ify 3.0.36 and later briefly show the window during creation without giving it focus. `normal` keeps the standard window behavior. LWJGL 2 ignores the window mode. The mode does not change automated input isolation. Use `--mcJvmArgs=-Dhorizonqa.client.window=normal` to watch an automated run.
 
 ## `horizonqa.client.sound`
 

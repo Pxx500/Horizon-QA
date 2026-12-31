@@ -709,7 +709,7 @@ def check_shared_options(args, saved, project):
             value = str((project / value).resolve())
         elif key in ("project_root", "agent_jar", "horizon_qa_jar"):
             value = str(value.resolve())
-        elif key == "window_mode" and saved["client"] and expected is None:
+        elif key == "window_mode" and saved["client"] and expected is None and os.name != "nt":
             expected = "hidden"
         if value != expected:
             raise ValueError(f"--{key.replace('_', '-')} conflicts with the shared launch configuration. "
@@ -1287,7 +1287,7 @@ def main():
             command.add_argument("--client", action="store_true", help="Launch an integrated client")
             command.add_argument("--client-task")
             command.add_argument("--window-mode", choices=("hidden", "normal"),
-                                 help="SDL client window mode (default: hidden)")
+                                 help="SDL client window mode (default: behind other windows on Windows, hidden elsewhere)")
             command.add_argument("--world-save", type=Path, help="Copy a closed save into the integrated client")
             command.add_argument("--accept-eula", action="store_true")
             command.add_argument("--mod-classes", type=Path, action="append", required=not shared)

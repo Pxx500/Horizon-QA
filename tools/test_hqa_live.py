@@ -1,4 +1,5 @@
 """File protocol checks for the live launcher, without starting Minecraft."""
+import argparse
 import importlib.util
 import io
 import json
@@ -1391,6 +1392,17 @@ with live['acquire_lock'](Path(sys.argv[2]), time.monotonic() + 10):
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertIn("conflicts with the shared launch", result.stderr)
             self.assertEqual(send.call_count, 2)
+
+    def test_shared_hidden_window_matches_only_the_platform_default(self):
+        saved = dict(client=True, window_mode=None)
+        options = dict.fromkeys(("project_root", "client", "server_task", "client_task", "world_save", "runtime_mod",
+                                 "gradle_prop", "mc_jvm_arg", "horizon_qa_jar", "agent_jar",
+                                 "enhanced_redefinition", "mod_classes"))
+        args = argparse.Namespace(**options, window_mode="hidden")
+        with patch.object(live.os, "name", "posix"):
+            live.check_shared_options(args, saved, self.root)
+        with patch.object(live.os, "name", "nt"), self.assertRaisesRegex(ValueError, "conflicts with the shared launch"):
+            live.check_shared_options(args, saved, self.root)
 
     def test_shared_resource_edit_requires_new_baseline_after_stop_or_recycle(self):
         resource = self.root / "mod/mixins.mod.json"
