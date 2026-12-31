@@ -221,7 +221,16 @@ Physical keyboard and mouse events are filtered from game input during automatio
 
 ### Audio and mobs
 
-The isolated launcher sets master volume to 50% and music and weather to 0%. Automatic sessions mute effective playback from startup. Enable configured volumes with `--gradle-argument=--mcJvmArgs=-Dhorizonqa.client.sound=true` or, for a direct launch, `--mcJvmArgs=-Dhorizonqa.client.sound=true`. Scenario `sound(true)` and `sound(false)` override playback until teardown. Muting stops current sounds. Saved options retain configured levels.
+Automatic clients mute playback by default from startup through shutdown. Choose the check that matches what you need to prove.
+
+- **Forge event filtering.** Leave playback muted when calling `ForgeHooksClient.playSound` directly. Its return value tells you whether a handler suppressed or replaced the sound. This check alone cannot tell you whether the engine played it.
+- **Sound engine levels.** With OpenAL Soft, set the environment variables `ALSOFT_DRIVERS=null` and `ALSOFT_LOGLEVEL=3` for that launch only. Check the client log for `OpenAL Soft on No Output`. This lets the engine process sound without sending it to the speakers. Call `sound(true)` before the relevant steps and `sound(false)` afterwards. Wait for the engine to apply each volume change before checking the level.
+
+Muting stops current sounds. Teardown restores the run default.
+
+The isolated launcher sets master volume to 50% and music and weather to 0% only when it creates `options.txt`. A modpack can supply different levels. HQA preserves the configured levels when saving options.
+
+To enable configured levels for the whole run, including menu music in a hidden window, pass `--gradle-argument=--mcJvmArgs=-Dhorizonqa.client.sound=true` or, for a direct launch, `--mcJvmArgs=-Dhorizonqa.client.sound=true`.
 
 By default, the scratch world blocks natural spawning and rejects living mobs from world generation, spawners, direct spawns and mods in all dimensions. Template entities and `helper.spawnEntity` still work, as do players, items and vehicles. Use `mobs(true)` to allow other sources. `mobs(false)` removes existing mobs in loaded dimensions and blocks new ones. Each integrated case restores that default after cleanup, even if it failed or never opened a client session.
 
