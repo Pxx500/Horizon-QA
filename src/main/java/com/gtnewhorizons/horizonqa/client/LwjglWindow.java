@@ -16,15 +16,21 @@ public final class LwjglWindow {
 
     /** Register before Forge creates the display, while SDL can still suppress initial activation. */
     public static void prepare() {
-        if (managesVisibility()) SdlInput.prepareWindow();
+        if (managesVisibility()) SdlInput.prepareWindow(background());
     }
 
     static void setHumanHandoff(boolean human) {
-        if (managesVisibility()) SdlInput.setWindowVisible(human);
+        if (!managesVisibility()) return;
+        if (human) SdlInput.presentWindow(background());
+        else SdlInput.withdrawWindow(background());
     }
 
     private static boolean managesVisibility() {
-        return HorizonQAProperties.clientWindowMode() == WindowMode.HIDDEN && LwjglInput.usesSdl();
+        return HorizonQAProperties.clientWindowMode() != WindowMode.NORMAL && LwjglInput.usesSdl();
+    }
+
+    private static boolean background() {
+        return HorizonQAProperties.clientWindowMode() == WindowMode.BACKGROUND;
     }
 
     public static void validateSize(int width, int height) {

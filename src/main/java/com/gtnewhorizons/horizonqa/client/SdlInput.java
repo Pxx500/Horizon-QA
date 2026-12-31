@@ -2,7 +2,10 @@ package com.gtnewhorizons.horizonqa.client;
 
 import static org.lwjgl.input.Keyboard.*;
 import static org.lwjgl.sdl.SDLEvents.*;
+import static org.lwjgl.sdl.SDLHints.*;
+import static org.lwjgl.sdl.SDLInit.SDL_IsMainThread;
 import static org.lwjgl.sdl.SDLKeycode.*;
+import static org.lwjgl.sdl.SDLProperties.SDL_GetPointerProperty;
 import static org.lwjgl.sdl.SDLProperties.SDL_SetBooleanProperty;
 import static org.lwjgl.sdl.SDLVideo.*;
 
@@ -21,6 +24,7 @@ import org.lwjgl.sdl.SDL_Event;
 import org.lwjgl.sdl.SDL_EventFilter;
 import org.lwjgl.system.JNI;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.windows.User32;
 
 import me.eigenraven.lwjgl3ify.api.DisplayEvents;
 import me.eigenraven.lwjgl3ify.api.InputEvents;
@@ -40,31 +44,116 @@ public final class SdlInput {
     private static long previousUserData;
     private static final ThreadLocal<Boolean> injecting = ThreadLocal.withInitial(() -> false);
 
+    // The pre- and post-create listeners share one display on the SDL video thread
+    private static SDL_EventFilter lowerShownWindow;
+    private static String previousActivation;
+
     private SdlInput() {}
 
-    static void prepareWindow() {
-        // Minimized Windows clients have a 0x0 drawable. Hidden windows retain their framebuffer.
+    static void prepareWindow(boolean background) {
+        // Minimized Windows clients cannot read back rendered pixels or resize. Hidden and covered windows can.
         DisplayEvents.addPreWindowCreateListener(context -> {
             int props = context.props();
-            if (!SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FOCUSABLE_BOOLEAN, false)
-                || !SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_MAXIMIZED_BOOLEAN, false)
-                || !SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true)) {
-                throw new IllegalStateException("Cannot configure the SDL test window: " + SDLError.SDL_GetError());
+            requireWindowChange(
+                SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FOCUSABLE_BOOLEAN, background)
+                    && SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_MAXIMIZED_BOOLEAN, false)
+                    && SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_MINIMIZED_BOOLEAN, false)
+                    && SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true));
+            if (background) {
+                previousActivation = suppressActivation();
+                // Since lwjgl3ify 3.0.36 the window can cover the desktop during GL setup
+                lowerShownWindow = SDL_EventFilter.create((userdata, address) -> {
+                    SDL_Event event = SDL_Event.create(address);
+                    if (event.type() == SDL_EVENT_WINDOW_SHOWN && SDL_IsMainThread()) {
+                        int id = event.window()
+                            .windowID();
+                        if (id == currentWindowId()) lower(SDL_GetWindowFromID(id));
+                    }
+                    return true;
+                });
+                requireWindowChange(SDL_AddEventWatch(lowerShownWindow, 0));
+            }
+        });
+        DisplayEvents.addPostWindowCreateListener(context -> {
+            if (!background) {
+                requireWindowChange(SDL_HideWindow(context.window()));
+                return;
+            }
+            try {
+                requireWindowChange(SDL_ShowWindow(context.window()));
+                requireLowered(context.window());
+            } finally {
+                SDL_RemoveEventWatch(lowerShownWindow, 0);
+                lowerShownWindow.free();
+                lowerShownWindow = null;
+                restoreActivation(previousActivation);
             }
         });
     }
 
-    static void setWindowVisible(boolean visible) {
+    private static String suppressActivation() {
+        String previous = SDL_GetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN);
+        requireWindowChange(SDL_SetHintWithPriority(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0", SDL_HINT_OVERRIDE));
+        return previous;
+    }
+
+    private static void restoreActivation(String previous) {
+        requireWindowChange(SDL_ResetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN));
+        if (previous != null && !previous.equals(SDL_GetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN))) {
+            requireWindowChange(SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, previous));
+        }
+    }
+
+    static void presentWindow(boolean background) {
         onVideoThread(() -> {
             long window = requireWindow(mainWindowId());
-            boolean changed = visible
-                ? SDL_SetWindowFocusable(window, true) && SDL_ShowWindow(window) && SDL_RestoreWindow(window)
-                : SDL_HideWindow(window) && SDL_SetWindowFocusable(window, false);
-            if (!changed) {
-                throw new IllegalStateException("Cannot change SDL window visibility: " + SDLError.SDL_GetError());
+            requireWindowChange(
+                SDL_SetWindowFocusable(window, true) && SDL_ShowWindow(window) && SDL_RestoreWindow(window));
+            // Windows ignores a plain raise while another application has focus
+            if (background)
+                requireWindowChange(SDL_SetWindowAlwaysOnTop(window, true) && SDL_SetWindowAlwaysOnTop(window, false));
+            return null;
+        });
+    }
+
+    static void withdrawWindow(boolean background) {
+        onVideoThread(() -> {
+            long window = requireWindow(mainWindowId());
+            if (background) {
+                // Restores a window the person minimized. SDL_RestoreWindow would activate it
+                User32.ShowWindow(nativeWindow(window), User32.SW_SHOWNOACTIVATE);
+                // Hiding returns focus to the previously active application
+                String previous = suppressActivation();
+                try {
+                    requireWindowChange(SDL_HideWindow(window) && SDL_ShowWindow(window));
+                    requireLowered(window);
+                } finally {
+                    restoreActivation(previous);
+                }
+            } else {
+                requireWindowChange(SDL_HideWindow(window) && SDL_SetWindowFocusable(window, false));
             }
             return null;
         });
+    }
+
+    private static long nativeWindow(long window) {
+        return SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, 0);
+    }
+
+    private static boolean lower(long window) {
+        int flags = User32.SWP_NOMOVE | User32.SWP_NOSIZE | User32.SWP_NOACTIVATE;
+        return User32.SetWindowPos(null, nativeWindow(window), User32.HWND_BOTTOM, 0, 0, 0, 0, flags);
+    }
+
+    private static void requireLowered(long window) {
+        if (!lower(window)) {
+            throw new IllegalStateException("Cannot move the SDL test window behind other windows");
+        }
+    }
+
+    private static void requireWindowChange(boolean changed) {
+        if (!changed) throw new IllegalStateException("Cannot change the SDL test window: " + SDLError.SDL_GetError());
     }
 
     private static int currentWindowId() {
@@ -105,6 +194,8 @@ public final class SdlInput {
             return prior == 0 || JNI.invokePPZ(priorData, address, prior);
         });
         SDL_SetEventFilter(inputFilter, 0);
+        // A person can click or type into the window before isolation starts
+        drainEvents();
         testKeys = keys;
     }
 
