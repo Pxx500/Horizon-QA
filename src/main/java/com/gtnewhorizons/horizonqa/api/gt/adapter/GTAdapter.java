@@ -124,7 +124,4 @@ public interface GTAdapter {
 
     /** Rotate GT tile entity fields stored in exported structure NBT. */
     void rotateStructureTileNbt(NBTTagCompound nbt, int rotation);
-
-    /** Set up a test machine so it can be removed. Called before the grid sweep invalidates its tile entity. */
-    void prepareRemoval(IGregTechTileEntity tile);
 }

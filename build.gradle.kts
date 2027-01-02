@@ -17,7 +17,7 @@ tasks.test {
 val hqaTools = tasks.register<Zip>("hqaTools") {
     dependsOn(":live-agent:jar")
     group = "build"
-    description = "Package the portable client/server supervisor, report verifier, offline structure checker and live agent"
+    description = "Package the hqa CLI, client/server supervisor, report verifier, offline structure checker and live agent"
     archiveBaseName.set("horizonqa")
     archiveVersion.set(project.version.toString())
     archiveClassifier.set("tools")
@@ -30,7 +30,10 @@ val hqaTools = tasks.register<Zip>("hqaTools") {
         into("scripts")
     }
     from("tools") {
-        include("hqa-live.py", "verify-client-reports.py", "README.md", "__init__.py", "hqa_fixture/*.py")
+        include(
+            "hqa", "hqa-live.py", "verify-client-reports.py", "README.md", "__init__.py", "hqa_fixture/*.py", "hqa_cli/*.py"
+        )
+        filesMatching("hqa") { permissions { unix("rwxr-xr-x") } }
         into("tools")
     }
     from(liveAgentJar) { into("agent") }

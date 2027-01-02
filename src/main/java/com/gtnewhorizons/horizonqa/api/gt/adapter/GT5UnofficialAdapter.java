@@ -4,9 +4,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.nio.charset.StandardCharsets;
 import java.util.List;
-import java.util.UUID;
 import java.util.function.Consumer;
 
 import net.minecraft.nbt.NBTTagCompound;
@@ -30,7 +28,6 @@ public final class GT5UnofficialAdapter implements GTAdapter {
 
     private static final String POLLUTION_CLASS = "gregtech.common.pollution.Pollution";
     private static final String FACING_NBT_KEY = "mFacing";
-    private static final UUID TEST_OWNER = UUID.nameUUIDFromBytes("HorizonQA".getBytes(StandardCharsets.UTF_8));
 
     private final Method pollutionMethod;
     private final Field processingLogicField;
@@ -285,12 +282,6 @@ public final class GT5UnofficialAdapter implements GTAdapter {
             facing = facing.getRotation(ForgeDirection.UP);
         }
         nbt.setShort(FACING_NBT_KEY, (short) facing.ordinal());
-    }
-
-    @Override
-    public void prepareRemoval(IGregTechTileEntity tile) {
-        // Multiblock removal looks up the owner's team and throws for machines no player placed
-        if (tile.getOwnerUuid() == null) tile.setOwnerUuid(TEST_OWNER);
     }
 
     private static int countOutputHatches(MTEMultiBlockBase multi) {
