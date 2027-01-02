@@ -449,7 +449,7 @@ def structure_stem(path):
     return match.group(1) if match else None
 
 
-def stage_changes(root, watch, stage):
+def stage_changes(root, watch, stage, extra_test_paths=None):
     deleted = {}
     current = {}
     changes = set()
@@ -457,7 +457,8 @@ def stage_changes(root, watch, stage):
     for kind in KINDS:
         (stage / kind).mkdir()
         baseline = inventory([root / "baseline" / kind])
-        current[kind] = files = inventory(watch[kind])
+        sources = [*watch[kind], *(extra_test_paths or [])] if kind == "test" else watch[kind]
+        current[kind] = files = inventory(sources)
         deleted[kind] = sorted(baseline.keys() - files.keys())
         for name in baseline.keys() | files.keys():
             if baseline.get(name) == files.get(name):
@@ -548,7 +549,9 @@ def last_run(root, session):
         params = request["args"]
         if not isinstance(params, dict) or not isinstance(params.get("tests", []), list):
             raise ValueError(f"Invalid run arguments for sequence {seq}")
-        result = {key: params[key] for key in ("keepOnFailure", "startPaused", "profile") if key in params}
+        if params.get("scratchSources"):
+            raise ValueError(f"Cannot --rerun run {seq} because it used --test-sources")
+        result = {key: params[key] for key in ("keepOnFailure", "startPaused", "profile", "interactive") if key in params}
         result["tests"] = params.get("tests", [])
         return result
     raise ValueError(f"No previous run request in {requests}")
@@ -648,7 +651,8 @@ def restart(args):
     if args.rerun:
         print(f"Rerunning in {options.session_dir}", file=sys.stderr)
         run = argparse.Namespace(command="run", session_dir=options.session_dir, timeout_seconds=options.timeout_seconds,
-                                 no_compile=True, no_wait=False)
+                                 no_compile=True, no_wait=False, interactive=bool(params.get("interactive")),
+                                 test_sources=None, scratch_project=":", compile_cmd=None)
         reply, code = send(run, params)
     else:
         reply, code = ready, 0
@@ -743,14 +747,17 @@ def current_shared(shared):
 
 
 def shared_compilation(args, state):
-    project = (args.project_root or (Path(state["project"]) if state else Path.cwd())).resolve()
-    if not args.test_sources:
+    project_root = getattr(args, "project_root", None)
+    project = (project_root or (Path(state["project"]) if state else Path.cwd())).resolve()
+    if not getattr(args, "test_sources", None):
         return project, None, None
-    launch = state["start"] if state else vars(args)
-    task = launch["client_task" if launch["client"] else "server_task"] or ""
-    mods = launch["runtime_mod"]
+    launch = state.get("start") if state else vars(args)
+    if launch is None:
+        launch = {}
+    task = launch.get("client_task" if launch.get("client") else "server_task") or ""
+    mods = launch.get("runtime_mod") or []
     fullpack = bool(mods) or task.split(":")[-1].startswith("runFullPack")
-    sdk = launch["horizon_qa_jar"]
+    sdk = launch.get("horizon_qa_jar")
     for path in mods:
         jar = (project / path).resolve()
         dev = jar.with_name(jar.stem + "-dev.jar")
@@ -758,6 +765,15 @@ def shared_compilation(args, state):
             sdk = dev
             break
     return project, "reobfHqaScratchJar" if fullpack else "hqaScratchJar", Path(sdk).resolve() if sdk else None
+
+
+def build_scratch_jar(args, project, task, sdk):
+    sources = (project / args.test_sources).resolve()
+    key = hashlib.sha256(os.path.normcase(str(sources)).encode()).hexdigest()[:16]
+    output = project / "build/horizonqa-scratch" / key / "scratch.jar"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    compile_scratch(args, project, task, sdk, output)
+    return output
 
 
 def compile_scratch(args, project, task, sdk, output):
@@ -848,12 +864,7 @@ def shared_run(args):
     with acquire_preparation_lock(project, time.monotonic() + timeout) if building else nullcontext():
         compile_outputs(args.compile_cmd, project)
         if task:
-            sources = (project / args.test_sources).resolve()
-            key = hashlib.sha256(os.path.normcase(str(sources)).encode()).hexdigest()[:16]
-            output = project / "build/horizonqa-scratch" / key / "scratch.jar"
-            output.parent.mkdir(parents=True, exist_ok=True)
-            compile_scratch(args, project, task, sdk, output)
-            paths = [output]
+            paths = [build_scratch_jar(args, project, task, sdk)]
         bundle = inventory(paths)
 
     with acquire_lock(shared / "shared.lock", time.monotonic() + timeout):
@@ -894,13 +905,34 @@ def command_args(args):
             raise ValueError("--profile-warmup must be in 0..120000")
         if args.profile_samples is not None and not 1 <= args.profile_samples <= 12000:
             raise ValueError("--profile-samples must be in 1..12000")
+        if getattr(args, "interactive", False) and args.profile_samples is not None:
+            raise ValueError("--interactive cannot be combined with profiling")
         tests = [token.strip() for group in args.tests for token in group.split(",")]
         if "" in tests:
             raise ValueError("Empty test selector")
         params = dict(tests=tests, keepOnFailure=args.keep_on_failure, startPaused=args.start_paused)
+        if getattr(args, "interactive", False):
+            params["interactive"] = True
         if args.profile_samples is not None:
             params["profile"] = dict(warmupTicks=args.profile_warmup, sampleTicks=args.profile_samples)
         return params
+    if args.command == "act":
+        if args.seq < 1:
+            raise ValueError("Expected a positive --seq")
+        action = args.action.strip()
+        dot = action.rfind(".")
+        if dot <= 0 or dot >= len(action) - 1 or any(ch.isspace() for ch in action):
+            raise ValueError("Expected --action as package.Class.method")
+        if args.timeout_ticks is not None and args.timeout_ticks < 1:
+            raise ValueError("--timeout-ticks must be positive")
+        params = dict(seq=args.seq, action=action)
+        if args.timeout_ticks is not None:
+            params["timeoutTicks"] = args.timeout_ticks
+        return params
+    if args.command == "finish":
+        if args.seq < 1:
+            raise ValueError("Expected a positive --seq")
+        return dict(seq=args.seq)
     if args.command not in ("step", "inspect"):
         return {}
     inspect = {}
@@ -1019,7 +1051,13 @@ def send(args, params=None):
     root = args.session_dir.resolve()
     state = read_json(root / "cli-state.json")
     clients = participant_dirs(root, state.get("players", []))
+    if clients and args.command in ("act", "finish"):
+        raise ValueError(f"{args.command} is not supported in multiplayer sessions")
     if clients and args.command == "run":
+        if getattr(args, "interactive", False) or (params and params.get("interactive")):
+            raise ValueError("--interactive is not supported in multiplayer sessions")
+        if getattr(args, "test_sources", None):
+            raise ValueError("--test-sources is not supported in multiplayer sessions")
         return multiplayer_run(args, root, state, clients, params if params is not None else command_args(args))
     if clients and args.command == "stop":
         try:
@@ -1069,6 +1107,46 @@ def stop_participants(root, clients, timeout, keep_runtime_files, *, restart=Fal
         raise RuntimeError("Multiplayer shutdown failed: " + "; ".join(errors))
 
 
+def original_run_tests(root, session, run_seq):
+    requests = root / "requests"
+    claimed = requests / f"{run_seq:06d}.claimed.json"
+    pending = requests / f"{run_seq:06d}.request.json"
+    original = read_json(claimed if claimed.exists() else pending)
+    if (not isinstance(original, dict) or original.get("protocol") != 1
+            or original.get("sessionId") != session or original.get("seq") != run_seq
+            or original.get("command") != "run"):
+        raise ValueError(f"Mismatched original run request {run_seq}")
+    tests = original.get("args", {}).get("tests", [])
+    if not isinstance(tests, list):
+        raise ValueError(f"Invalid original run selectors for sequence {run_seq}")
+    return tests
+
+
+def verify_run_reports(root, session, run_seq, reply, tests=None):
+    if tests is None:
+        tests = original_run_tests(root, session, run_seq)
+    directory = root / "runs" / f"{run_seq:06d}"
+    verified = subprocess.run([sys.executable, str(TOOLS / "verify-client-reports.py"), str(directory),
+                               "--tests", ",".join(tests), "--launch-id", f"{session}-{run_seq}"],
+                              stdout=sys.stderr)
+    code = reply["data"]["exitCode"]
+    if verified.returncode != code or code not in (0, 1, 2):
+        raise ValueError("Report verification disagrees with the live run")
+    return code
+
+
+def interactive_outcome_code(reply):
+    data = reply["data"]
+    outcome = data.get("outcome")
+    if outcome is None and isinstance(data.get("scenario"), dict):
+        outcome = data["scenario"].get("verdict")
+    if outcome in ("PASSED", "SKIPPED"):
+        return 0
+    if outcome in ("FAILED", "TIMED_OUT"):
+        return 1
+    return 2
+
+
 def send_one(args, params=None, reserved=None):
     root = args.session_dir.resolve()
     state = read_json(root / "cli-state.json")
@@ -1096,15 +1174,26 @@ def send_one(args, params=None, reserved=None):
             params = command_args(args)
         if reserved is not None:
             seq, stage = reserved
-        elif args.command == "run":
+        elif args.command in ("run", "act"):
             prep_lock = acquire_preparation_lock(Path(state["project"]), time.monotonic() + args.timeout_seconds)
             try:
                 if not args.no_compile:
-                    compile_outputs(
-                        args.compile_cmd if args.compile_cmd is not None else state["compile"],
-                        state["project"])
+                    if args.command == "run":
+                        compile_outputs(
+                            args.compile_cmd if args.compile_cmd is not None else state["compile"],
+                            state["project"])
+                    elif args.compile_cmd is not None:
+                        compile_outputs(args.compile_cmd, state["project"])
+                    elif not getattr(args, "test_sources", None):
+                        compile_outputs(state["compile"], state["project"])
+                extra_test_paths = []
+                if getattr(args, "test_sources", None):
+                    project, task, sdk = shared_compilation(args, state)
+                    extra_test_paths = [build_scratch_jar(args, project, task, sdk)]
+                    if args.command == "run":
+                        params["scratchSources"] = True
                 seq, stage = reserve(root)
-                params["deleted"] = stage_changes(root, state["watch"], stage)
+                params["deleted"] = stage_changes(root, state["watch"], stage, extra_test_paths)
             finally:
                 release_preparation_lock(prep_lock)
         else:
@@ -1112,12 +1201,17 @@ def send_one(args, params=None, reserved=None):
         check_runtime()
         request = dict(protocol=1, seq=seq, sessionId=session, command=args.command)
         write_json(root / "requests" / f"{seq:06d}.request.json", dict(request, args=params))
-        if args.command == "run" and args.no_wait:
-            return dict(seq=seq, command="run", status="submitted"), 0
+        if args.command in ("run", "act") and args.no_wait:
+            return dict(seq=seq, command=args.command, status="submitted"), 0
     deadline = time.monotonic() + args.timeout_seconds
-    reply = wait_for(root / "replies" / f"{seq:06d}.reply.json", deadline, check_runtime)
+    try:
+        reply = wait_for(root / "replies" / f"{seq:06d}.reply.json", deadline, check_runtime)
+    except TimeoutError as error:
+        raise TimeoutError(f"{error} (use 'wait --seq {seq}' instead of resubmitting)") from error
     if args.command == "wait":
-        original = read_json(root / "requests" / f"{seq:06d}.claimed.json")
+        claimed = root / "requests" / f"{seq:06d}.claimed.json"
+        pending = root / "requests" / f"{seq:06d}.request.json"
+        original = read_json(claimed if claimed.exists() else pending)
         request = dict(protocol=1, seq=seq, sessionId=session, command=original["command"])
         if any(original[key] != value for key, value in request.items()):
             raise ValueError("Mismatched claimed request")
@@ -1127,14 +1221,17 @@ def send_one(args, params=None, reserved=None):
     if reply["code"] != "OK":
         return reply, 2
     if request["command"] == "run":
-        directory = root / "runs" / f"{seq:06d}"
-        verified = subprocess.run([sys.executable, str(TOOLS / "verify-client-reports.py"), str(directory),
-                                   "--tests", ",".join(params["tests"]), "--launch-id", f"{session}-{seq}"],
-                                  stdout=sys.stderr)
-        code = reply["data"]["exitCode"]
-        if verified.returncode != code or code not in (0, 1, 2):
-            raise ValueError("Report verification disagrees with the live run")
-        return reply, code
+        if "exitCode" in reply["data"]:
+            return reply, verify_run_reports(root, session, seq, reply, params["tests"])
+        if "scenario" in reply["data"]:
+            return reply, interactive_outcome_code(reply)
+        raise ValueError("Run reply is missing exitCode and scenario")
+    if request["command"] == "act":
+        if "exitCode" in reply["data"]:
+            return reply, verify_run_reports(root, session, params["seq"], reply)
+        return reply, interactive_outcome_code(reply)
+    if request["command"] == "finish":
+        return reply, verify_run_reports(root, session, params["seq"], reply)
     if args.command == "stop":
         summary = wait_for(closed, deadline, check_runtime)
         finish_stop(args, root, state, summary, deadline)
@@ -1267,14 +1364,14 @@ def main():
         comparison.add_argument(f"--max-{metric}-regression-pct", type=float, metavar="PCT")
     experiments = commands.add_parser("history", help="Summarize completed runs in a live or stopped session")
     experiments.add_argument("--session-dir", type=Path, required=True)
-    for name in ("start", "restart", "run", "shared-run", "status", "stop", "wait", "pause", "resume", "step", "inspect",
-                 "release", "command", "handoff", "reclaim"):
+    for name in ("start", "restart", "run", "act", "finish", "shared-run", "status", "stop", "wait", "pause", "resume",
+                 "step", "inspect", "release", "command", "handoff", "reclaim"):
         command = commands.add_parser(name)
         shared = name == "shared-run"
         command.add_argument("--shared-dir" if shared else "--session-dir", type=Path, required=True)
         timeout = {"start": 180, "shared-run": 180, "restart": None, "step": 660}.get(name, 120)
         command.add_argument("--timeout-seconds", type=int, default=timeout)
-        if name in ("start", "run", "shared-run"):
+        if name in ("start", "run", "act", "shared-run"):
             command.add_argument("--compile-cmd")
         if shared:
             command.add_argument("--output-dir", type=Path)
@@ -1312,10 +1409,24 @@ def main():
             command.add_argument("--profile-warmup", type=int, default=0, metavar="N")
             command.add_argument("--profile-samples", type=int, metavar="N")
         if name == "run":
+            command.add_argument("--interactive", action="store_true",
+                                 help="Keep one selected case open after preparation for act and finish")
             command.add_argument("--no-compile", action="store_true")
             command.add_argument("--keep-on-failure", action="store_true")
             command.add_argument("--start-paused", action="store_true")
             command.add_argument("--no-wait", action="store_true", help="Print the sequence for a later wait")
+            command.add_argument("--test-sources", type=Path, help="Compile a scratch test directory for this run")
+            command.add_argument("--scratch-project", default=":", help="Gradle project for scratch tests (default: :)")
+        if name == "act":
+            command.add_argument("--seq", type=int, required=True, help="Sequence number of the open interactive run")
+            command.add_argument("--action", required=True, help="Public static action method as package.Class.method")
+            command.add_argument("--timeout-ticks", type=int, help="Tick budget for this action")
+            command.add_argument("--test-sources", type=Path, help="Compile a scratch test directory for this action")
+            command.add_argument("--scratch-project", default=":", help="Gradle project for scratch tests (default: :)")
+            command.add_argument("--no-compile", action="store_true")
+            command.add_argument("--no-wait", action="store_true", help="Print the sequence for a later wait")
+        if name == "finish":
+            command.add_argument("--seq", type=int, required=True, help="Sequence number of the interactive run")
         if name == "wait":
             command.add_argument("--seq", type=int, required=True)
         if name in ("step", "inspect"):

@@ -146,6 +146,14 @@ public final class ReloadState {
         return stagedDynamic.size() + definedDynamic.size();
     }
 
+    public boolean isDefinedDynamic(String name) {
+        return definedDynamic.containsKey(name);
+    }
+
+    public boolean isStagedDynamic(String name) {
+        return stagedDynamic.containsKey(name);
+    }
+
     Set<String> stagedNames() {
         return Collections.unmodifiableSet(stagedDynamic.keySet());
     }

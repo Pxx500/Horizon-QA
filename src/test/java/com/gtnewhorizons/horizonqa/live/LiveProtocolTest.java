@@ -144,7 +144,7 @@ public class LiveProtocolTest {
             ready.get("startupTests")
                 .getAsInt());
         assertEquals(
-            "[\"run\",\"prepare\",\"apply\",\"abortPrepare\",\"status\",\"stop\",\"pause\",\"resume\",\"step\",\"inspect\",\"release\",\"command\",\"handoff\",\"reclaim\"]",
+            "[\"run\",\"act\",\"finish\",\"prepare\",\"apply\",\"abortPrepare\",\"status\",\"stop\",\"pause\",\"resume\",\"step\",\"inspect\",\"release\",\"command\",\"handoff\",\"reclaim\"]",
             ready.getAsJsonObject("capabilities")
                 .get("commands")
                 .toString());

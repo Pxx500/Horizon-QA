@@ -22,6 +22,7 @@ import com.gtnewhorizons.horizonqa.HorizonQAMod;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties;
 import com.gtnewhorizons.horizonqa.api.GameTestHelper;
 import com.gtnewhorizons.horizonqa.api.GameTestInfrastructureException;
+import com.gtnewhorizons.horizonqa.api.client.ClientTest;
 import com.gtnewhorizons.horizonqa.client.ClientTaskQueue.Phase;
 import com.gtnewhorizons.horizonqa.internal.FatalErrors;
 import com.gtnewhorizons.horizonqa.live.LiveGate;
@@ -58,6 +59,8 @@ public final class ClientSession {
     private CompletableFuture<Void> captures;
     private Throwable cleanupError;
     private Error fatalCleanupError;
+    private GameTestHelper owner;
+    private ClientTest ownerClient;
 
     public ClientSession(File artifacts, Consumer<List<String>> windowDiagnostics) {
         this.windowDiagnostics = windowDiagnostics;
@@ -74,14 +77,22 @@ public final class ClientSession {
         active = session;
     }
 
+    /** Returns the client handle already attached to {@code helper} while its session remains open. */
+    public static synchronized ClientTest attachedClient(GameTestHelper helper) {
+        ClientSession session = active;
+        return session != null && session.owner == helper && !session.closed ? session.ownerClient : null;
+    }
+
     /**
      * Attaches the sole client session to this test. Teardown invalidates queued work, captures a completed
      * frame on failure, releases input, runs client cleanup, and closes the screen before server cleanup
      */
-    public static synchronized void attach(GameTestHelper helper, ClientSession session) {
+    public static synchronized void attach(GameTestHelper helper, ClientSession session, ClientTest ownerClient) {
         if (!HorizonQAProperties.clientAutomationEnabled())
             throw new IllegalStateException("Automated client test mode is disabled");
         if (active != null) throw new IllegalStateException("Another client test still owns the screen");
+        session.owner = helper;
+        session.ownerClient = ownerClient;
         helper.afterTestAsync(100, () -> session.close(helper.hasFailed()));
         helper.afterTest(() -> session.diagnostics.forEach(helper::recordDiagnostic));
         helper.onEachTick("client lifecycle", () -> {
@@ -323,7 +334,11 @@ public final class ClientSession {
 
     private void completeTeardown(Throwable error) {
         retainFatalCleanup(error);
-        active = null;
+        synchronized (ClientSession.class) {
+            owner = null;
+            ownerClient = null;
+            active = null;
+        }
         if (error != null) teardown.completeExceptionally(error);
         else teardown.complete(null);
         FatalErrors.rethrow(fatalCleanupError);

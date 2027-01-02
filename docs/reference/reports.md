@@ -75,6 +75,8 @@ A JUnit skip alone cannot tell you whether the test executed. Check the JSON sta
 
 Case entries include the identity and outcome above, `timeSeconds` (simulated `ticks / 20`), `wallTimeSeconds`, `timing` and `steps`. A parameterized row adds `parameters`. Optional `output` lines contain parameters, warnings and [events](events.md). The reporter omits empty output. A failed case has a `failure` object. Intentional skips use `skipReason` and `skipType`.
 
+Interactive live scenarios (`hqa-live.py run --interactive`, `act`, `finish`) keep schema 5 unchanged. Steps added by each action append to `tests[].steps`, and `output` includes `interactive=true` plus one `interactiveAction=<class.method>` diagnostic per action so the report shows that the run was interactive.
+
 ### Interrupted runs
 
 If the server stops or reported execution aborts before completion, active cases become `error` with failure type

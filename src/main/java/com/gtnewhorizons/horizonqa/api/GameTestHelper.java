@@ -40,7 +40,6 @@ import com.gtnewhorizons.horizonqa.api.gt.GTNHGameTestHelper;
 import com.gtnewhorizons.horizonqa.internal.FixtureEntities;
 import com.gtnewhorizons.horizonqa.internal.GameTestInstance;
 import com.gtnewhorizons.horizonqa.internal.RandomBlockTicks;
-import com.gtnewhorizons.horizonqa.internal.SequenceRunner;
 import com.gtnewhorizons.horizonqa.live.LiveGate;
 import com.gtnewhorizons.horizonqa.live.profile.TickProfiler;
 import com.mojang.authlib.GameProfile;
@@ -110,19 +109,21 @@ public class GameTestHelper {
 
     /**
      * Create and attach a new {@link GameTestSequence} to this test. Must be called at most once per
-     * test method. Returns the sequence so the caller can chain step methods.
+     * test method, or at most once per action body in an interactive live scenario (where the first call
+     * in each action resumes the existing sequence at the current tick). Returns the sequence so the
+     * caller can chain step methods.
      *
-     * @throws IllegalStateException if the test already has a sequence, including one created by a scenario
+     * @throws IllegalStateException if the current test or action body already started a sequence,
+     *                               including one created by a scenario
      */
     public final GameTestSequence startSequence() {
-        SequenceRunner seq = new SequenceRunner(instance);
-        instance.setSequence(seq);
-        return seq;
+        return instance.startSequence();
     }
 
     /**
      * Immediately mark this test as passed. Equivalent to {@code startSequence().thenSucceed()} but
-     * without the one-tick delay.
+     * without the one-tick delay. In an interactive live scenario, this ends the current preparation
+     * or action body and settles the scenario back to {@code READY} without running case cleanup.
      */
     public void succeed() {
         instance.succeed();
@@ -223,10 +224,7 @@ public class GameTestHelper {
 
     /** Whether execution or an earlier teardown has already failed or timed out. Read on the server thread. */
     public boolean hasFailed() {
-        return switch (instance.getStatus()) {
-            case FAILED, ERROR, TIMED_OUT -> true;
-            default -> false;
-        };
+        return instance.hasFailed();
     }
 
     /** Stable selected test id, including the parameter case suffix when present */

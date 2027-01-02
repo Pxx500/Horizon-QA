@@ -2,6 +2,8 @@ package com.gtnewhorizons.horizonqa.live;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -14,6 +16,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import net.minecraft.entity.player.EntityPlayerMP;
+import net.minecraft.launchwrapper.Launch;
 import net.minecraft.network.play.server.S00PacketKeepAlive;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.WorldServer;
@@ -22,11 +25,15 @@ import com.github.bsideup.jabel.Desugar;
 import com.google.gson.JsonObject;
 import com.gtnewhorizons.horizonqa.HorizonQAMod;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties;
+import com.gtnewhorizons.horizonqa.api.GameTestHelper;
 import com.gtnewhorizons.horizonqa.internal.FatalErrors;
 import com.gtnewhorizons.horizonqa.internal.GameTestCatalog;
+import com.gtnewhorizons.horizonqa.internal.GameTestInstance;
 import com.gtnewhorizons.horizonqa.internal.GameTestRunner;
+import com.gtnewhorizons.horizonqa.internal.GameTestStatus;
 import com.gtnewhorizons.horizonqa.internal.GridSweeper;
 import com.gtnewhorizons.horizonqa.internal.HeldCells;
+import com.gtnewhorizons.horizonqa.internal.InteractiveScenario;
 import com.gtnewhorizons.horizonqa.internal.MultiplayerFiles;
 import com.gtnewhorizons.horizonqa.internal.ReportedRun;
 import com.gtnewhorizons.horizonqa.internal.TestCell;
@@ -51,7 +58,15 @@ public final class LiveSession {
     private final LiveReload reload;
 
     private final RunLogBuffer logs = new RunLogBuffer();
-    private volatile boolean paused;
+
+    // Publish one atomic state to the client thread without exposing server-owned run state
+    private enum Pause {
+        NONE,
+        ORDINARY,
+        INTERACTIVE
+    }
+
+    private volatile Pause pauseState = Pause.NONE;
     private HeldCells held;
     private Step step;
     private String pendingBreakpoint;
@@ -325,6 +340,8 @@ public final class LiveSession {
                 updateStatus();
                 ok(request, tickData());
             }
+            case "act" -> act(request);
+            case "finish" -> finish(request);
             case "run", "release", "prepare", "apply", "abortPrepare" -> {
                 if (active != null || GameTestRunner.isActive() || step != null) {
                     respond(request, LiveCode.BUSY, "Another run or step is active");
@@ -418,17 +435,23 @@ public final class LiveSession {
     }
 
     private void pause() {
-        paused = true;
+        pauseState = active != null && active.interactive && !active.isFinishing() && pendingReply == null
+            ? Pause.INTERACTIVE
+            : Pause.ORDINARY;
         TickProfiler.markInterrupted();
     }
 
     private void resume() {
         breakpoint = null;
-        paused = false;
+        pauseState = Pause.NONE;
     }
 
     boolean isPaused() {
-        return paused;
+        return pauseState != Pause.NONE;
+    }
+
+    boolean isInteractivePaused() {
+        return pauseState == Pause.INTERACTIVE;
     }
 
     private JsonObject tickData() {
@@ -461,17 +484,203 @@ public final class LiveSession {
         }
         step = new Step(request, ticks, server, target, before, syncedBefore);
         breakpoint = null;
-        paused = false;
+        pauseState = Pause.NONE;
         updateStatus();
     }
 
     void onServerTickEnd() {
         tick++;
-        if (step == null) return;
+        boolean settledReady = checkInteractiveReady();
+        if (step == null) {
+            if (settledReady) updateStatus();
+            return;
+        }
         step.executed++;
-        if (--step.remaining > 0 || pendingBreakpoint != null) return;
+        if (pendingBreakpoint != null || (--step.remaining > 0 && !settledReady)) return;
         pause();
         finishStep();
+    }
+
+    private boolean checkInteractiveReady() {
+        if (active == null || !active.interactive || !active.hasOutstandingRequest() || active.isFinishing()) {
+            return false;
+        }
+        GameTestInstance instance = ReportedRun.activeInteractiveInstance();
+        if (instance == null || !instance.isInteractiveReady()) return false;
+        pause();
+        publishInteractiveReady(instance);
+        return true;
+    }
+
+    private void publishInteractiveReady(GameTestInstance instance) {
+        LiveRequest target = active.outstandingRequest();
+        LiveReload.Batch replyBatch = active.replyBatch();
+        InteractiveScenario scenario = instance.interactive();
+        InteractiveScenario.BodyResult body = scenario.lastBodyResult();
+        InteractiveScenario.Snapshot snapshot = scenario.snapshot(active.request.seq(), active.testId());
+        JsonObject data = LiveProtocol.bodyResultData(body, snapshot, replyBatch.applied());
+        String json = protocol.reply(target, LiveCode.OK, null, replyBatch.warnings, data);
+        active.clearOutstandingRequest();
+        active.clearActionBatch();
+        try {
+            LiveProtocol.write(protocol.replyFile(target.seq()), json);
+        } catch (IOException failure) {
+            HorizonQAMod.LOG.error("Cannot publish interactive ready reply", failure);
+        }
+    }
+
+    private void act(LiveRequest request) throws IOException, LiveProtocol.RequestException {
+        if (step != null) {
+            respond(request, LiveCode.BUSY, "Step in progress");
+            return;
+        }
+        long runSeq = request.scenarioSequence();
+        String action = CellInspector.string(
+            request.args()
+                .get("action"))
+            .trim();
+        int dot = action.lastIndexOf('.');
+        if (dot <= 0 || dot >= action.length() - 1
+            || action.chars()
+                .anyMatch(Character::isWhitespace)) {
+            throw new LiveProtocol.RequestException(
+                LiveCode.INVALID_REQUEST,
+                "Expected action as package.Class.method");
+        }
+        Integer requestedTimeout = null;
+        if (request.args()
+            .has("timeoutTicks")) {
+            int value = CellInspector.integer(
+                request.args()
+                    .get("timeoutTicks"));
+            if (value <= 0) {
+                throw new LiveProtocol.RequestException(LiveCode.INVALID_REQUEST, "Expected positive timeoutTicks");
+            }
+            requestedTimeout = value;
+        }
+        if (active == null || !active.interactive) {
+            respond(request, LiveCode.INVALID_STATE, "No interactive scenario is open");
+            return;
+        }
+        if (active.request.seq() != runSeq) {
+            respond(
+                request,
+                LiveCode.INVALID_STATE,
+                "Scenario sequence " + runSeq + " does not match open scenario " + active.request.seq());
+            return;
+        }
+        GameTestInstance instance = ReportedRun.activeInteractiveInstance();
+        if (active.hasOutstandingRequest() || active.isFinishing()
+            || pendingReply != null
+            || instance == null
+            || !instance.isInteractiveReady()) {
+            respond(request, LiveCode.BUSY, "Interactive scenario is not ready");
+            return;
+        }
+        LiveReload.Batch actionBatch = reload.forAction(request, active.preparationPlan());
+        Method method = resolveActionMethod(action, action.substring(0, dot), action.substring(dot + 1));
+        int timeoutTicks = requestedTimeout != null ? requestedTimeout : active.defaultTimeoutTicks();
+        active.beginAction(request, actionBatch);
+        breakpoint = null;
+        instance.runInteractiveAction(action, method, timeoutTicks);
+        if (instance.isInteractiveReady()) {
+            pause();
+            publishInteractiveReady(instance);
+        } else {
+            resume();
+        }
+        updateStatus();
+    }
+
+    private static Method resolveActionMethod(String action, String className, String methodName)
+        throws LiveProtocol.RequestException {
+        ClassLoader loader = Launch.classLoader != null ? Launch.classLoader : LiveSession.class.getClassLoader();
+        Class<?> owner;
+        try {
+            owner = Class.forName(className, false, loader);
+        } catch (ClassNotFoundException failure) {
+            throw new LiveProtocol.RequestException(
+                LiveCode.INVALID_REQUEST,
+                "Action class not found: " + className,
+                failure);
+        } catch (LinkageError failure) {
+            throw new LiveProtocol.RequestException(
+                LiveCode.INVALID_REQUEST,
+                "Cannot load action class " + className + ": " + failure,
+                failure);
+        }
+        if (!Modifier.isPublic(owner.getModifiers())) {
+            throw new LiveProtocol.RequestException(
+                LiveCode.INVALID_REQUEST,
+                "Action class must be public: " + className);
+        }
+        Method method;
+        try {
+            method = owner.getDeclaredMethod(methodName, GameTestHelper.class);
+        } catch (NoSuchMethodException failure) {
+            throw new LiveProtocol.RequestException(
+                LiveCode.INVALID_REQUEST,
+                "Expected public static void " + methodName + "(GameTestHelper) on " + className,
+                failure);
+        } catch (LinkageError failure) {
+            throw new LiveProtocol.RequestException(
+                LiveCode.INVALID_REQUEST,
+                "Cannot inspect action " + action + ": " + failure,
+                failure);
+        }
+        if (!Modifier.isPublic(method.getModifiers()) || !Modifier.isStatic(method.getModifiers())
+            || method.getReturnType() != void.class) {
+            throw new LiveProtocol.RequestException(
+                LiveCode.INVALID_REQUEST,
+                "Expected public static void " + methodName + "(GameTestHelper) on " + className);
+        }
+        return method;
+    }
+
+    private void finish(LiveRequest request) throws IOException, LiveProtocol.RequestException {
+        long runSeq = request.scenarioSequence();
+        if (active == null) {
+            String saved = protocol.completedScenario(runSeq, request);
+            if (saved != null) {
+                LiveProtocol.write(protocol.replyFile(request.seq()), saved);
+                return;
+            }
+            respond(request, LiveCode.INVALID_STATE, "No interactive scenario for sequence " + runSeq);
+            return;
+        }
+        if (!active.interactive || active.request.seq() != runSeq) {
+            respond(
+                request,
+                LiveCode.INVALID_STATE,
+                active.interactive
+                    ? "Scenario sequence " + runSeq + " does not match open scenario " + active.request.seq()
+                    : "Active run is not interactive");
+            return;
+        }
+        if (active.isFinishing() || pendingReply != null) {
+            respond(request, LiveCode.BUSY, "Finish is already in progress");
+            return;
+        }
+        if (step != null) {
+            respond(step.request, LiveCode.RUN_INTERRUPTED, "Interrupted by finish");
+            step = null;
+        }
+        GameTestInstance instance = ReportedRun.activeInteractiveInstance();
+        if (active.hasOutstandingRequest() || instance == null || !instance.isInteractiveReady()) {
+            LiveRequest interrupted = active.outstandingRequest();
+            if (interrupted != null) {
+                respond(interrupted, LiveCode.RUN_INTERRUPTED, "Interrupted by finish");
+            }
+            active.beginFinish(request);
+            ReportedRun.requestAbort("Interactive scenario finished during execution");
+            resume();
+            updateStatus();
+            return;
+        }
+        active.beginFinish(request);
+        resume();
+        instance.finishInteractive();
+        updateStatus();
     }
 
     private void finishStep() {
@@ -561,6 +770,23 @@ public final class LiveSession {
         else if (handoff) state = "HANDOFF";
         else if (isPaused()) state = held == null ? "PAUSED" : "HELD";
         else state = active == null && step == null ? "IDLE" : "RUNNING";
+        InteractiveScenario.Snapshot scenario = null;
+        if (active != null && active.interactive && !active.isFinishing() && pendingReply == null) {
+            GameTestInstance instance = ReportedRun.activeInteractiveInstance();
+            if (instance != null && instance.interactive() != null
+                && !instance.interactive()
+                    .isTerminated()) {
+                scenario = instance.interactive()
+                    .snapshot(active.request.seq(), active.testId());
+            } else if (active.testId() != null) {
+                scenario = new InteractiveScenario.Snapshot(
+                    active.request.seq(),
+                    active.testId(),
+                    InteractiveScenario.Phase.PREPARING,
+                    GameTestStatus.RUNNING.name(),
+                    Collections.emptyList());
+            }
+        }
         mailbox.update(
             new StatusSnapshot(
                 state,
@@ -574,12 +800,14 @@ public final class LiveSession {
                 held == null ? 0
                     : held.cells()
                         .size(),
-                breakpoint));
+                breakpoint,
+                scenario));
     }
 
-    private void run(LiveRequest request, MinecraftServer server) {
+    private void run(LiveRequest request, MinecraftServer server) throws LiveProtocol.RequestException {
+        boolean interactive = request.flag("interactive");
         LiveRun.ProfileOptions profiling = LiveRun.profileOptions(request.args());
-        LiveRun run = new LiveRun(protocol, request, logs, () -> tick + 1);
+        LiveRun run = new LiveRun(protocol, request, interactive, logs, () -> tick + 1);
         active = run;
         try {
             boolean startPaused = request.flag("startPaused");
@@ -596,15 +824,15 @@ public final class LiveSession {
             }, this::completed);
             if (pendingReply == null) {
                 if (startPaused) pause();
-                else paused = false;
+                else pauseState = Pause.NONE;
             }
             updateStatus();
         } catch (LiveProtocol.RequestException rejection) {
             if (rejection.getCause() != null) HorizonQAMod.LOG.warn("Live request rejected", rejection);
-            publish(run.failure(rejection.code, rejection.getMessage()));
+            publish(run.request, run.failure(rejection.code, rejection.getMessage()));
         } catch (IOException | RuntimeException | LinkageError failure) {
             HorizonQAMod.LOG.error("Live run failed", failure);
-            publish(run.failure(LiveCode.INTERNAL_ERROR, failure.toString()));
+            publish(run.request, run.failure(LiveCode.INTERNAL_ERROR, failure.toString()));
         }
     }
 
@@ -618,46 +846,54 @@ public final class LiveSession {
     private void completed(String json, List<TestCell> cells, HeldCells failed) {
         holdFailures(failed);
         completedRuns++;
-        try {
-            LiveProtocol.write(
-                protocol.run(active.request.seq())
-                    .resolve("live.json"),
-                json);
-        } catch (IOException | RuntimeException failure) {
-            if (closed) {
-                HorizonQAMod.LOG.error("Cannot publish interrupted run metadata", failure);
-                return;
-            }
-            json = protocol.reply(
-                active.request,
-                LiveCode.INTERNAL_ERROR,
-                failure.toString(),
-                Collections.emptyList(),
-                new JsonObject());
-        }
+        if (closed || !active.interactive) json = saveRun(json);
         if (closed) return;
         pendingReply = new PendingReply(json, cells);
         clientIdle = false;
         HorizonQAMod.proxy.completeLiveRun(() -> clientIdle = true);
     }
 
+    private String saveRun(String json) {
+        try {
+            LiveProtocol.write(
+                protocol.run(active.request.seq())
+                    .resolve("live.json"),
+                json);
+            return json;
+        } catch (IOException | RuntimeException failure) {
+            HorizonQAMod.LOG.error("Cannot publish run metadata", failure);
+            return protocol.reply(
+                active.request,
+                LiveCode.INTERNAL_ERROR,
+                failure.toString(),
+                Collections.emptyList(),
+                new JsonObject());
+        }
+    }
+
     private void publishSettled(MinecraftServer server) {
         PendingReply reply = pendingReply;
         pendingReply = null;
+        String settled;
         try {
             if (players != null) PlayerSnapshot.restoreAll(server, players);
-            publish(
-                reply.cells()
-                    .isEmpty() ? reply.json() : reply.settle(server.worldServerForDimension(0)));
+            settled = reply.cells()
+                .isEmpty() ? reply.json() : reply.settle(server.worldServerForDimension(0));
         } catch (RuntimeException | LinkageError failure) {
-            publish(
-                protocol.reply(
-                    active.request,
-                    LiveCode.INTERNAL_ERROR,
-                    failure.toString(),
-                    Collections.emptyList(),
-                    new JsonObject()));
+            settled = protocol.reply(
+                active.request,
+                LiveCode.INTERNAL_ERROR,
+                failure.toString(),
+                Collections.emptyList(),
+                new JsonObject());
         }
+        // Persist only after player restoration and the final cell check, so a retry sees the same result
+        if (active.interactive) settled = saveRun(settled);
+        LiveRequest target = active.outstandingRequest();
+        if (target != null && target != active.request) {
+            settled = LiveProtocol.addressedTo(LiveProtocol.JSON.fromJson(settled, JsonObject.class), target);
+        }
+        publish(target, settled);
     }
 
     private void finishActiveProfile() {
@@ -668,11 +904,12 @@ public final class LiveSession {
         }
     }
 
-    private void publish(String json) {
+    private void publish(LiveRequest target, String json) {
         finishActiveProfile();
-        Path file = protocol.replyFile(active.request.seq());
         active = null;
         updateStatus();
+        if (target == null) return;
+        Path file = protocol.replyFile(target.seq());
         try {
             LiveProtocol.write(file, json);
         } catch (IOException failure) {
@@ -725,6 +962,8 @@ public final class LiveSession {
             step = null;
         }
         if (active != null) {
+            LiveRequest pending = active.outstandingRequest();
+            if (pendingReply != null && active.interactive) saveRun(pendingReply.json());
             if (pendingReply == null) {
                 ReportedRun.requestAbort("Live session stopped");
                 try {
@@ -734,7 +973,9 @@ public final class LiveSession {
                 }
             }
             finishActiveProfile();
-            respond(active.request, LiveCode.RUN_INTERRUPTED, "Live session ended: " + shutdown.reason());
+            if (pending != null) {
+                respond(pending, LiveCode.RUN_INTERRUPTED, "Live session ended: " + shutdown.reason());
+            }
             active = null;
             pendingReply = null;
         }

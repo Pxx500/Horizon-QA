@@ -19,7 +19,13 @@ public final class ClientTaskQueue {
 
     private final Deque<Task<?>> pending = new ArrayDeque<>();
     private boolean closed;
+    private boolean executing;
     private CompletableFuture<?> inFlight;
+
+    /** True only when no client task is queued, actively dispatching or awaiting completion. */
+    public synchronized boolean isIdle() {
+        return !executing && pending.isEmpty() && (inFlight == null || inFlight.isDone());
+    }
 
     public synchronized <T> CompletableFuture<T> submit(Phase phase, Callable<T> action) {
         return submitWhenReady(phase, () -> true, action);
@@ -62,11 +68,18 @@ public final class ClientTaskQueue {
             task = pending.peek();
             if (closed || task == null || task.phase != phase) return;
             pending.remove();
+            executing = true;
         }
-        if (!task.execute()) {
+        boolean requeue = false;
+        try {
+            requeue = !task.execute();
+        } finally {
             synchronized (this) {
-                if (closed) task.reject();
-                else pending.addFirst(task);
+                executing = false;
+                if (requeue) {
+                    if (closed) task.reject();
+                    else pending.addFirst(task);
+                }
             }
         }
     }
@@ -108,7 +121,9 @@ public final class ClientTaskQueue {
 
         private void start() throws Exception {
             CompletableFuture<T> completion = action.call();
-            inFlight = completion;
+            synchronized (ClientTaskQueue.this) {
+                inFlight = completion;
+            }
             completion.whenComplete((value, error) -> {
                 if (error == null) result.complete(value);
                 else result.completeExceptionally(error);

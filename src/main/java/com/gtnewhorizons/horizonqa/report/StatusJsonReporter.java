@@ -198,7 +198,7 @@ public final class StatusJsonReporter {
         return out;
     }
 
-    private static JsonObject step(StepResult step) {
+    public static JsonObject step(StepResult step) {
         JsonObject out = new JsonObject();
         out.addProperty("index", step.index());
         out.addProperty("label", step.label());

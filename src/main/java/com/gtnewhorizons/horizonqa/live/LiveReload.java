@@ -2,10 +2,13 @@ package com.gtnewhorizons.horizonqa.live;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import net.minecraft.launchwrapper.Launch;
 import net.minecraft.launchwrapper.LaunchClassLoader;
@@ -109,6 +112,15 @@ final class LiveReload {
         return batch;
     }
 
+    /** Plans and applies strictly add-only classes for an open interactive scenario action. */
+    Batch forAction(LiveRequest request, ClassPlan preparationPlan) throws IOException, RequestException {
+        clear();
+        Batch batch = new Batch();
+        batch.prepareAddOnly(protocol, request, state, preparationPlan);
+        batch.apply(protocol, state);
+        return batch;
+    }
+
     static final class Batch {
 
         ClassPlan plan;
@@ -120,16 +132,18 @@ final class LiveReload {
         private final JsonArray dynamic = new JsonArray();
         private final JsonArray unloadable = new JsonArray();
 
-        void prepare(LiveProtocol protocol, LiveRequest request, ReloadState state, ClassReplay replay)
+        private static ClassPlan planChanges(LiveProtocol protocol, LiveRequest request, ReloadState state)
             throws IOException, RequestException {
             state.reconcileDynamic(name -> AgentBridge.definedBytes(name) != null);
-            plan = ClassPlanner.plan(
+            return ClassPlanner.plan(
                 protocol.root.resolve("baseline"),
                 protocol.stage(request.seq()),
                 request.deletions("mod"),
                 request.deletions("test"),
                 state);
-            warnings.addAll(plan.warnings());
+        }
+
+        private static void rejectBlocked(ClassPlan plan) throws RequestException {
             if (!plan.blockers()
                 .isEmpty()) {
                 PlanBlocker blocker = plan.blockers()
@@ -138,6 +152,9 @@ final class LiveReload {
                     LiveCode.valueOf(blocker.code()),
                     blocker.subject() + ": " + blocker.message());
             }
+        }
+
+        private void validateDynamicClasses() throws RequestException {
             if (!plan.dynamicClasses()
                 .isEmpty()
                 || !plan.removedDynamicClasses()
@@ -148,7 +165,85 @@ final class LiveReload {
                     AgentBridge.checkName(entry.getKey(), entry.getValue());
                 }
             }
+        }
+
+        void prepare(LiveProtocol protocol, LiveRequest request, ReloadState state, ClassReplay replay)
+            throws IOException, RequestException {
+            plan = planChanges(protocol, request, state);
+            warnings.addAll(plan.warnings());
+            rejectBlocked(plan);
+            validateDynamicClasses();
             prepareRedefinitions(state, replay);
+        }
+
+        void prepareAddOnly(LiveProtocol protocol, LiveRequest request, ReloadState state, ClassPlan preparationPlan)
+            throws IOException, RequestException {
+            ClassPlan raw = planChanges(protocol, request, state);
+            rejectBlocked(raw);
+            for (PlanWarning warning : raw.warnings()) {
+                if ("CLASS_NOT_UNLOADED".equals(warning.code()) && state.isDefinedDynamic(warning.subject())) continue;
+                warnings.add(warning);
+            }
+            Map<String, byte[]> prepResources = preparationPlan == null ? Collections.emptyMap()
+                : preparationPlan.overlayResources();
+            for (Map.Entry<String, byte[]> entry : raw.overlayResources()
+                .entrySet()) {
+                if (!Arrays.equals(entry.getValue(), prepResources.get(entry.getKey()))) {
+                    warnings.add(
+                        new PlanWarning(
+                            "RESOURCE_NOT_RELOADED",
+                            entry.getKey(),
+                            "Structure resources keep the preparation overlay during an interactive scenario"));
+                }
+            }
+            Set<String> prepDeleted = preparationPlan == null ? Collections.emptySet()
+                : preparationPlan.deletedStructureResources();
+            for (String path : raw.deletedStructureResources()) {
+                if (!prepDeleted.contains(path)) {
+                    warnings.add(
+                        new PlanWarning(
+                            "RESOURCE_NOT_RELOADED",
+                            path,
+                            "Structure resources keep the preparation overlay during an interactive scenario"));
+                }
+            }
+            if (!raw.redefineClasses()
+                .isEmpty()) {
+                String first = raw.redefineClasses()
+                    .keySet()
+                    .iterator()
+                    .next();
+                String action = raw.restoredClasses()
+                    .contains(first) ? "restoring" : "redefining";
+                throw new RequestException(
+                    LiveCode.INVALID_STATE,
+                    "Interactive actions are add-only; " + action
+                        + " class "
+                        + first
+                        + " requires finish and a new run");
+            }
+            for (String name : raw.dynamicClasses()
+                .keySet()) {
+                if (state.isStagedDynamic(name)) {
+                    throw new RequestException(
+                        LiveCode.INVALID_STATE,
+                        "Interactive actions are add-only; modifying staged class " + name
+                            + " requires finish and a new run");
+                }
+            }
+            plan = new ClassPlan(
+                Collections.emptyMap(),
+                Collections.emptySet(),
+                Collections.emptyMap(),
+                raw.dynamicClasses(),
+                Collections.emptySet(),
+                Collections.emptyMap(),
+                Collections.emptySet(),
+                Collections.emptyMap(),
+                Collections.emptySet(),
+                Collections.emptyList(),
+                Collections.emptyList());
+            validateDynamicClasses();
         }
 
         void apply(LiveProtocol protocol, ReloadState state) throws IOException, RequestException {

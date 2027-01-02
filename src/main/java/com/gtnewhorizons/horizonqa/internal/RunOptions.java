@@ -14,7 +14,7 @@ import com.gtnewhorizons.horizonqa.structure.OverlayResourceLoader;
 @Desugar
 public record RunOptions(ReportConfig reportConfig, File junitFile, File statusFile, File artifactsRoot,
     boolean exitWhenComplete, boolean sweepAfterRun, boolean publishLastResult, OverlayResourceLoader resourceLoader,
-    BiConsumer<GameTestInstance, TestCell> beforeCleanupObserver) {
+    BiConsumer<GameTestInstance, TestCell> beforeCleanupObserver, boolean interactive) {
 
     public boolean keepOnFailure() {
         return beforeCleanupObserver != null;
@@ -38,16 +38,23 @@ public record RunOptions(ReportConfig reportConfig, File junitFile, File statusF
             false,
             true,
             null,
-            null);
+            null,
+            false);
     }
 
     public static RunOptions live(String tests, boolean selectsAllTests, File runDir, String launchId,
         OverlayResourceLoader resourceLoader) {
-        return live(tests, selectsAllTests, runDir, launchId, resourceLoader, null);
+        return live(tests, selectsAllTests, runDir, launchId, resourceLoader, null, false);
     }
 
     public static RunOptions live(String tests, boolean selectsAllTests, File runDir, String launchId,
         OverlayResourceLoader resourceLoader, BiConsumer<GameTestInstance, TestCell> beforeCleanupObserver) {
+        return live(tests, selectsAllTests, runDir, launchId, resourceLoader, beforeCleanupObserver, false);
+    }
+
+    public static RunOptions live(String tests, boolean selectsAllTests, File runDir, String launchId,
+        OverlayResourceLoader resourceLoader, BiConsumer<GameTestInstance, TestCell> beforeCleanupObserver,
+        boolean interactive) {
         File junitFile = new File(runDir, "TEST-horizonqa.xml");
         File statusFile = new File(runDir, "horizonqa-result.json");
         return new RunOptions(
@@ -59,6 +66,7 @@ public record RunOptions(ReportConfig reportConfig, File junitFile, File statusF
             true,
             false,
             resourceLoader,
-            beforeCleanupObserver);
+            beforeCleanupObserver,
+            interactive);
     }
 }
