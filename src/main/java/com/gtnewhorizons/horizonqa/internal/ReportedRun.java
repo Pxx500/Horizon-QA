@@ -169,6 +169,16 @@ public final class ReportedRun {
         return null;
     }
 
+    /** Server-thread view of the sole open interactive instance, if any. */
+    public static GameTestInstance activeInteractiveInstance() {
+        ReportedRun run = current();
+        if (run == null || !run.options.interactive()) return null;
+        for (ResultEntry entry : run.resultEntries) {
+            if (entry.instance != null && entry.instance.isInteractive()) return entry.instance;
+        }
+        return null;
+    }
+
     public static ReportedRun configurationFailure(Supplier<List<IssueResult>> configurationIssues) {
         return new ReportedRun(
             GameTestCatalog.empty(),
@@ -410,6 +420,7 @@ public final class ReportedRun {
             }
             GameTestInstance inst = result.instance();
             inst.observeFailure(options, result.cell());
+            if (options.interactive()) inst.enableInteractive();
             batchInstances.add(inst);
         }
 

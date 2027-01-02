@@ -48,12 +48,22 @@ public final class ClientTest {
             .forEach(window -> window.addDiagnostic(output::add));
     }
 
-    /** Starts fluent authoring on this test's existing sequence and attaches its sole client session */
+    /**
+     * Starts fluent authoring on this test's sequence and attaches or reuses its sole client session.
+     * In an interactive live scenario, later actions calling this method with the same {@code helper}
+     * reuse the attached client session and open window state; if preparation was server-only, the first
+     * client action attaches the session normally
+     */
     public static ClientScenario scenario(GameTestHelper helper) {
         var sequence = (SequenceRunner) helper.startSequence();
+        ClientTest existing = ClientSession.attachedClient(helper);
+        if (existing != null) {
+            return new ClientScenario(helper, sequence, existing);
+        }
         ClientTest client = new ClientTest(helper);
-        ClientSession.attach(helper, client.session);
+        ClientSession.attach(helper, client.session, client);
         sequence.onExecutionEnd(client.session.operations()::close);
+        sequence.setInteractiveSettleCondition(client.session.operations()::isIdle);
         return new ClientScenario(helper, sequence, client);
     }
 

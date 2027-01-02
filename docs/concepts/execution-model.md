@@ -94,5 +94,8 @@ A recipe can finish after 451 simulated warp ticks while the case reports `ticks
 |---|---|
 | Iterate on one failing fixture with overlays | Interactive `run` or `runthis` |
 | Inspect a namespace, holder, or subsystem visually | Interactive `runall <selector>` |
+| Keep one Live fixture, GUI, and client session open across exploratory actions | [Interactive live continuation](../guide/live-testing.md#continue-a-live-scenario-interactively) |
 | Verify batch hooks or batch ordering locally | Manually reported execution |
 | Produce CI artifacts and a stable exit code | Automatic `ci` execution |
+
+In an [interactive live session](../guide/live-testing.md#continue-a-live-scenario-interactively), a single `GameTestInstance` remains open after preparation settles into `READY`. Each `act` command resumes the same `GameTestHelper`, sequence scheduler, and client session without rerunning setup or interim cleanup. Each action uses the same START, world tick, END phase ordering and its own tick timeout budget. Cleanup, `@AfterBatch` hooks, cell sweeping, and report writing run once on `finish`.

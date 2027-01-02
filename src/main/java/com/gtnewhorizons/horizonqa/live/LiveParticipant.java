@@ -56,6 +56,7 @@ public final class LiveParticipant {
                         .size(),
                     reload.state.dynamicClassCount(),
                     0,
+                    null,
                     null));
             LiveRequest request;
             while ((request = mailbox.poll()) != null) {

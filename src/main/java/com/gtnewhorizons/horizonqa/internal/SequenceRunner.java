@@ -25,9 +25,11 @@ public final class SequenceRunner implements GameTestSequence {
     private final Deque<SequenceStep> pendingSteps = new ArrayDeque<>();
     private final List<SequenceStep> steps = new ArrayList<>();
     private final List<Runnable> endActions = new ArrayList<>();
+    private long scheduleOrigin = 0;
     private long currentScheduledTick = 0;
     private long lastScheduledTick = -1;
     private TestPhase lastPhase = null;
+    private SequenceStep executing;
     private boolean hasEvents = false;
 
     public SequenceRunner(GameTestInstance instance) {
@@ -300,9 +302,33 @@ public final class SequenceRunner implements GameTestSequence {
     }
 
     private long resolveEventTick(TestPhase phase) {
-        if (hasEvents) return Math.max(1, currentScheduledTick);
-        if (currentScheduledTick <= 0) return 1;
+        if (hasEvents) return Math.max(scheduleOrigin + 1, currentScheduledTick);
+        if (currentScheduledTick <= scheduleOrigin) return scheduleOrigin + 1;
         return phase == TestPhase.START ? currentScheduledTick + 1 : currentScheduledTick;
+    }
+
+    /** Resets declaration scheduling for a new interactive action at {@code originTick}. */
+    void resumeAt(long originTick) {
+        if (originTick < 0) throw new IllegalArgumentException("originTick must not be negative");
+        if (!pendingSteps.isEmpty()) throw new IllegalStateException("Cannot resume a sequence with pending steps");
+        scheduleOrigin = originTick;
+        currentScheduledTick = originTick;
+        lastScheduledTick = -1;
+        lastPhase = null;
+        hasEvents = false;
+    }
+
+    /** Discards remaining steps and cancels any in-flight future without running permanent end actions. */
+    void endInteractiveBody(long currentTick) {
+        cancelActiveOperation();
+        // A step that ends the body from its own callback still completes normally
+        if (pendingSteps.peek() != executing) interruptActiveStep(currentTick);
+        pendingSteps.clear();
+    }
+
+    /** Registers the client idle check used before pausing an interactive scenario between actions. */
+    public void setInteractiveSettleCondition(BooleanSupplier idle) {
+        instance.setSettleCondition(idle);
     }
 
     private static void validateMaxTicks(int maxTicks) {
@@ -313,8 +339,7 @@ public final class SequenceRunner implements GameTestSequence {
     // same tick, ticks always ascending) guarantees remaining steps are either same-tick later-phase
     // or a later tick — both will be processed by the matching phase call.
     void tick(long currentTick, TestPhase phase) {
-        while (!pendingSteps.isEmpty() && !instance.getStatus()
-            .isDone()) {
+        while (!pendingSteps.isEmpty() && instance.canTickSequence()) {
             SequenceStep head = pendingSteps.peek();
             if (head.kind == StepKind.IDLE) {
                 if (head.start(currentTick)) recordStarted(head);
@@ -335,7 +360,7 @@ public final class SequenceRunner implements GameTestSequence {
             if (head.kind == StepKind.WAIT_UNTIL) {
                 head.attempts++;
                 try {
-                    head.action.run();
+                    execute(head);
                     long schedulingDelay = currentTick - head.scheduledTick;
                     head.complete(currentTick);
                     recordFinished(head);
@@ -365,7 +390,7 @@ public final class SequenceRunner implements GameTestSequence {
                     continue;
                 }
                 try {
-                    head.action.run();
+                    execute(head);
                     head.complete(currentTick);
                     recordFinished(head);
                     pendingSteps.poll();
@@ -376,6 +401,15 @@ public final class SequenceRunner implements GameTestSequence {
                     throw e;
                 }
             }
+        }
+    }
+
+    private void execute(SequenceStep step) {
+        executing = step;
+        try {
+            step.action.run();
+        } finally {
+            executing = null;
         }
     }
 

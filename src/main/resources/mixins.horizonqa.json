@@ -6,5 +6,5 @@
   "compatibilityLevel": "JAVA_8",
   "mixins": ["MixinFMLCommonHandler", "MixinItemStack", "MixinMinecraftServer", "MixinNetworkManager", "MixinWorldServer", "WorldServerAccessor"],
   "server": ["MixinDedicatedServer", "NetworkSystemAccessor", "MixinNetHandlerPlayServer"],
-  "client": ["MixinMinecraft", "MixinIntegratedServer", "MixinEntityRenderer", "MixinGameSettings", "GuiDisconnectedAccessor", "GuiScreenAccessor"]
+  "client": ["MixinMinecraft", "MixinIntegratedServer", "MixinEntityRenderer", "MixinEntityClientPlayerMP", "MixinGameSettings", "GuiDisconnectedAccessor", "GuiScreenAccessor"]
 }

@@ -63,4 +63,24 @@ public class ClientTaskQueueTest {
         queue.dispatch(END);
         assertTrue(next.isDone());
     }
+
+    @Test
+    public void isIdleTracksPendingExecutingAndInFlightTasks() {
+        assertTrue(queue.isIdle());
+
+        CompletableFuture<Void> gesture = new CompletableFuture<>();
+        boolean[] idleDuringExecute = { true };
+        queue.submitAsync(END, () -> {
+            idleDuringExecute[0] = queue.isIdle();
+            return true;
+        }, () -> gesture);
+        assertFalse(queue.isIdle());
+
+        queue.dispatch(END);
+        assertFalse(idleDuringExecute[0]);
+        assertFalse(queue.isIdle());
+
+        gesture.complete(null);
+        assertTrue(queue.isIdle());
+    }
 }

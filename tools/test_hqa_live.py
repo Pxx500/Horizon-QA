@@ -1640,6 +1640,163 @@ with live['acquire_lock'](Path(sys.argv[2]), time.monotonic() + 10):
         request = json.loads((self.root / "requests/000001.request.json").read_text(encoding="utf-8"))
         self.assertEqual(request, dict(protocol=1, seq=1, command="status", sessionId="session", args={}))
 
+    def test_interactive_run_act_and_finish_lifecycle_and_exit_codes(self):
+        # 1. run --interactive READY pass -> exit 0
+        self.reply("run", outcome="PASSED", scenario=dict(seq=1, phase="READY", verdict="PASSED", actions=[]))
+        result = self.invoke("run", "--interactive", "--tests", "mod:Suite.prepared")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.request()["args"]["interactive"])
+
+        # 2. act passing -> exit 0, act failing -> exit 1, act stale seq -> exit 2
+        live.write_json(self.root / "replies/000002.reply.json",
+                        dict(protocol=1, seq=2, command="act", code="OK", sessionId="session",
+                             data=dict(outcome="PASSED", ticks=2, steps=[],
+                                       scenario=dict(seq=1, phase="READY", verdict="PASSED", actions=[]))))
+        act_pass = self.invoke("act", "--seq", "1", "--action", "scratch.OpenBus.run", "--timeout-ticks", "150")
+        self.assertEqual(act_pass.returncode, 0, act_pass.stderr)
+        act_req = live.read_json(self.root / "requests/000002.request.json")
+        self.assertEqual(act_req["args"], dict(seq=1, action="scratch.OpenBus.run", timeoutTicks=150,
+                                               deleted=dict(mod=[], test=[])))
+
+        live.write_json(self.root / "replies/000003.reply.json",
+                        dict(protocol=1, seq=3, command="act", code="OK", sessionId="session",
+                             data=dict(outcome="FAILED", message="wrong count", ticks=1, steps=[],
+                                       scenario=dict(seq=1, phase="READY", verdict="FAILED", actions=[]))))
+        act_fail = self.invoke("act", "--seq", "1", "--action", "scratch.CheckBus.run")
+        self.assertEqual(act_fail.returncode, 1, act_fail.stderr)
+
+        live.write_json(self.root / "replies/000004.reply.json",
+                        dict(protocol=1, seq=4, command="act", code="INVALID_STATE",
+                             message="Scenario sequence 99 does not match", sessionId="session", data={}))
+        stale = self.invoke("act", "--seq", "99", "--action", "scratch.CheckBus.run")
+        self.assertEqual(stale.returncode, 2)
+
+        # 3. finish verifies against original run 1 selectors and launch ID; repeat finish recovers lost reply
+        (self.root / "requests/000001.request.json").rename(self.root / "requests/000001.claimed.json")
+        for seq in (5, 6):
+            live.write_json(self.root / f"replies/{seq:06d}.reply.json",
+                            dict(protocol=1, seq=seq, command="finish", code="OK", sessionId="session",
+                                 data=dict(exitCode=1)))
+        with patch.object(subprocess, "run", return_value=Mock(returncode=1)) as verify:
+            first_finish = self.invoke("finish", "--seq", "1")
+            recovered_finish = self.invoke("finish", "--seq", "1")
+        self.assertEqual(first_finish.returncode, 1, first_finish.stderr)
+        self.assertEqual(recovered_finish.returncode, 1, recovered_finish.stderr)
+        self.assertEqual(verify.call_count, 2)
+        self.assertEqual(verify.call_args.args[0][-4:],
+                         ["--tests", "mod:Suite.prepared", "--launch-id", "session-1"])
+
+    def test_interactive_run_failed_preparation_exits_one_and_no_wait_act_waits_cleanly(self):
+        self.reply("run", outcome="FAILED", message="prep broke",
+                   scenario=dict(seq=1, phase="READY", verdict="FAILED", actions=[]))
+        prep_fail = self.invoke("run", "--interactive", "--tests", "mod:Suite.prepared")
+        self.assertEqual(prep_fail.returncode, 1, prep_fail.stderr)
+
+        submitted = self.invoke("act", "--seq", "1", "--action", "scratch.Inspect.run", "--no-wait")
+        self.assertEqual(submitted.returncode, 0, submitted.stderr)
+        self.assertEqual(json.loads(submitted.stdout), dict(seq=2, command="act", status="submitted"))
+        (self.root / "requests/000002.request.json").rename(self.root / "requests/000002.claimed.json")
+        live.write_json(self.root / "replies/000002.reply.json",
+                        dict(protocol=1, seq=2, command="act", code="OK", sessionId="session",
+                             data=dict(outcome="PASSED", ticks=1, steps=[],
+                                       scenario=dict(seq=1, phase="READY", verdict="FAILED", actions=[]))))
+        waited = self.invoke("wait", "--seq", "2")
+        self.assertEqual(waited.returncode, 0, waited.stderr)
+
+    def test_interactive_compile_failure_and_invalid_args_leave_scenario_untouched(self):
+        src = self.root / "scratch-src"
+        src.mkdir()
+        (src / "Broken.java").write_text("class Broken {", encoding="utf-8")
+        with patch.object(live, "compile_scratch", side_effect=subprocess.CalledProcessError(1, "gradlew")):
+            failed = self.invoke("act", "--seq", "1", "--action", "Broken.run", "--test-sources", str(src))
+        self.assertEqual(failed.returncode, 2)
+        self.assertFalse(any((self.root / "requests").iterdir()))
+        self.assertFalse((self.root / "stage").exists())
+
+        for bad in (["act", "--seq", "0", "--action", "a.b"],
+                    ["act", "--seq", "1", "--action", "noDot"],
+                    ["act", "--seq", "1", "--action", "a.b", "--timeout-ticks", "0"],
+                    ["finish", "--seq", "0"],
+                    ["run", "--interactive", "--profile-samples", "5", "--tests", "a:b.c"]):
+            self.assertEqual(self.invoke(*bad).returncode, 2)
+        self.assertFalse(any((self.root / "requests").iterdir()))
+
+    def test_interactive_scratch_selects_fullpack_or_dev_task_and_stages_with_watched_outputs(self):
+        src = self.root / "scratch-src"
+        src.mkdir()
+        (src / "Step1.java").write_text("public class Step1 {}", encoding="utf-8")
+        (self.root / "mod/ModChanged.class").write_bytes(b"edited-mod")
+        seen_tasks = []
+
+        def fake_compile(args, project, task, sdk, output):
+            seen_tasks.append((task, sdk))
+            with zipfile.ZipFile(output, "w") as jar:
+                jar.writestr("scratch/Step1.class", b"new-action")
+
+        # Dev session -> hqaScratchJar
+        live.write_json(self.root / "cli-state.json",
+                        dict(sessionId="session", pid=os.getpid(), side="CLIENT", project=str(self.root),
+                             watch=self.watch, compile="./gradlew classes",
+                             start=dict(client=True, client_task=":runClient25", server_task=":runServer25",
+                                        runtime_mod=[], horizon_qa_jar=None)))
+        with patch.object(live, "compile_scratch", side_effect=fake_compile):
+            res = self.invoke("act", "--seq", "1", "--action", "scratch.Step1.run",
+                              "--test-sources", str(src), "--no-wait")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(seen_tasks[-1][0], "hqaScratchJar")
+        # Both watched mod edit AND scratch action class are staged so JVM detects mod edits!
+        self.assertEqual((self.root / "stage/000001/mod/ModChanged.class").read_bytes(), b"edited-mod")
+        self.assertEqual((self.root / "stage/000001/test/scratch/Step1.class").read_bytes(), b"new-action")
+
+        # FullPack session -> reobfHqaScratchJar with sibling -dev.jar SDK
+        libs = self.root / "libs"
+        libs.mkdir()
+        (libs / "horizonqa.jar").write_bytes(b"prod")
+        (libs / "horizonqa-dev.jar").write_bytes(b"dev")
+        live.write_json(self.root / "cli-state.json",
+                        dict(sessionId="session", pid=os.getpid(), side="CLIENT", project=str(self.root),
+                             watch=self.watch, compile="./gradlew reobfJar",
+                             start=dict(client=True, client_task=":runFullPack", server_task=":runFullPackServer",
+                                        runtime_mod=[str(libs / "horizonqa.jar")], horizon_qa_jar=None)))
+        with patch.object(live, "compile_scratch", side_effect=fake_compile):
+            res_fp = self.invoke("act", "--seq", "1", "--action", "scratch.Step1.run",
+                                 "--test-sources", str(src), "--no-wait")
+        self.assertEqual(res_fp.returncode, 0, res_fp.stderr)
+        self.assertEqual(seen_tasks[-1], ("reobfHqaScratchJar", (libs / "horizonqa-dev.jar").resolve()))
+
+    def test_interactive_rejected_for_multiplayer_and_shared_run_and_rerun_refuses_scratch(self):
+        # Multiplayer rejects --interactive, act, finish
+        live.write_json(self.root / "cli-state.json",
+                        dict(sessionId="session", pid=os.getpid(), side="SERVER", project=str(self.root),
+                             watch=self.watch, compile=None, players=["Alice", "Bob"]))
+        for cmd in (["run", "--interactive", "--tests", "a:b.c"],
+                    ["act", "--seq", "1", "--action", "a.b"],
+                    ["finish", "--seq", "1"]):
+            self.assertEqual(self.invoke(*cmd).returncode, 2)
+
+        # shared-run does not accept --interactive
+        with self.assertRaises(SystemExit) as exit_info:
+            self.invoke("shared-run", "--interactive", "--test-classes", str(self.root / "test"),
+                        "--mod-classes", str(self.root / "mod"))
+        self.assertEqual(exit_info.exception.code, 2)
+
+        # last_run preserves interactive=True, refuses scratchSources=True
+        live.write_json(self.root / "requests/000001.claimed.json",
+                        dict(protocol=1, seq=1, sessionId="session", command="run",
+                             args=dict(tests=["mod:Suite.prep"], interactive=True)))
+        self.assertEqual(live.last_run(self.root, "session"),
+                         dict(tests=["mod:Suite.prep"], interactive=True))
+        live.write_json(self.root / "requests/000002.claimed.json",
+                        dict(protocol=1, seq=2, sessionId="session", command="run",
+                             args=dict(tests=["mod:Suite.prep"], interactive=True, scratchSources=True)))
+        with self.assertRaises(ValueError):
+            live.last_run(self.root, "session")
+
+    def test_timeout_error_includes_wait_seq_guidance(self):
+        result = self.invoke("status", "--timeout-seconds", "0")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("wait --seq 1", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

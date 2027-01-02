@@ -3,6 +3,8 @@ package com.gtnewhorizons.horizonqa.live;
 import java.io.IOException;
 import java.io.StringReader;
 import java.lang.management.ManagementFactory;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -24,6 +26,7 @@ import com.gtnewhorizons.horizonqa.HorizonQAMod;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties;
 import com.gtnewhorizons.horizonqa.api.TickProfile;
 import com.gtnewhorizons.horizonqa.internal.HeldCells;
+import com.gtnewhorizons.horizonqa.internal.InteractiveScenario;
 import com.gtnewhorizons.horizonqa.internal.RunOptions;
 import com.gtnewhorizons.horizonqa.live.inspect.CellInspector;
 import com.gtnewhorizons.horizonqa.live.reload.AgentBridge;
@@ -31,6 +34,8 @@ import com.gtnewhorizons.horizonqa.live.reload.ClassPlan.PlanWarning;
 import com.gtnewhorizons.horizonqa.report.AtomicReportWriter;
 import com.gtnewhorizons.horizonqa.report.CaseResult;
 import com.gtnewhorizons.horizonqa.report.RunResult;
+import com.gtnewhorizons.horizonqa.report.StatusJsonReporter;
+import com.gtnewhorizons.horizonqa.report.StepResult;
 
 /** Protocol v1 filenames, envelopes and publication rules for a single JVM. */
 final class LiveProtocol {
@@ -56,6 +61,22 @@ final class LiveProtocol {
             if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive()
                 .isBoolean()) throw invalid("Expected boolean " + key);
             return value.getAsBoolean();
+        }
+
+        long scenarioSequence() throws RequestException {
+            JsonElement value = args.get("seq");
+            if (value == null || !value.isJsonPrimitive()
+                || !value.getAsJsonPrimitive()
+                    .isNumber()) {
+                throw invalid("Expected a positive scenario sequence");
+            }
+            try {
+                long parsed = Long.parseLong(value.getAsString());
+                if (parsed < 1) throw invalid("Expected a positive scenario sequence");
+                return parsed;
+            } catch (NumberFormatException cause) {
+                throw new RequestException(LiveCode.INVALID_REQUEST, "Expected a positive scenario sequence", cause);
+            }
         }
 
         private static RequestException invalid(String message) {
@@ -162,6 +183,8 @@ final class LiveProtocol {
                 participant ? Arrays.asList("status", "stop", "prepare", "apply", "abortPrepare")
                     : Arrays.asList(
                         "run",
+                        "act",
+                        "finish",
                         "prepare",
                         "apply",
                         "abortPrepare",
@@ -228,6 +251,37 @@ final class LiveProtocol {
         return JSON.toJson(json);
     }
 
+    /** Reissue the settled run result without keeping completed scenarios in memory. */
+    String completedScenario(long seq, LiveRequest target) throws IOException {
+        Path file = run(seq).resolve("live.json");
+        if (!Files.isRegularFile(file)) return null;
+        JsonObject saved;
+        try (var reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            saved = JSON.fromJson(reader, JsonObject.class);
+        }
+        if (!numberEquals(saved.get("protocol"), VERSION) || !numberEquals(saved.get("seq"), seq)
+            || !sessionId.equals(CellInspector.string(saved.get("sessionId")))
+            || !"run".equals(CellInspector.string(saved.get("command")))
+            || !saved.getAsJsonObject("data")
+                .has("interactive"))
+            return null;
+        return addressedTo(saved, target);
+    }
+
+    /** Replaces the outcome when settlement fails, keeping the run's test data for history and retries. */
+    static String withOutcome(String json, LiveCode code, String message) {
+        JsonObject result = JSON.fromJson(json, JsonObject.class);
+        result.addProperty("code", code.name());
+        result.addProperty("message", message);
+        return JSON.toJson(result);
+    }
+
+    static String addressedTo(JsonObject result, LiveRequest target) {
+        result.addProperty("seq", target.seq());
+        result.addProperty("command", target.command());
+        return JSON.toJson(result);
+    }
+
     void respond(LiveRequest request, LiveCode code, String message, JsonObject data) throws IOException {
         write(replyFile(request.seq()), reply(request, code, message, Collections.emptyList(), data));
     }
@@ -245,6 +299,43 @@ final class LiveProtocol {
             summary.add(key, full.get(key));
         }
         return summary;
+    }
+
+    static JsonObject scenarioSummary(InteractiveScenario.Snapshot snapshot) {
+        JsonObject data = new JsonObject();
+        data.addProperty("seq", snapshot.seq());
+        data.addProperty("testId", snapshot.testId());
+        data.addProperty(
+            "phase",
+            snapshot.phase()
+                .name());
+        data.addProperty("verdict", snapshot.verdict());
+        JsonArray actions = new JsonArray();
+        for (InteractiveScenario.ActionSummary action : snapshot.actions()) {
+            JsonObject entry = new JsonObject();
+            entry.addProperty("action", action.action());
+            entry.addProperty("outcome", action.outcome());
+            entry.addProperty("ticks", action.ticks());
+            entry.addProperty("message", action.message());
+            actions.add(entry);
+        }
+        data.add("actions", actions);
+        return data;
+    }
+
+    static JsonObject bodyResultData(InteractiveScenario.BodyResult body, InteractiveScenario.Snapshot snapshot,
+        JsonObject applied) {
+        JsonObject data = new JsonObject();
+        if (body.action() != null) data.addProperty("action", body.action());
+        data.addProperty("outcome", body.outcome());
+        data.addProperty("message", body.message());
+        data.addProperty("ticks", body.ticks());
+        JsonArray steps = new JsonArray();
+        for (StepResult step : body.steps()) steps.add(StatusJsonReporter.step(step));
+        data.add("steps", steps);
+        data.add("applied", applied);
+        data.add("scenario", scenarioSummary(snapshot));
+        return data;
     }
 
     static JsonObject runData(RunResult result, RunOptions options, JsonObject applied, HeldCells held) {

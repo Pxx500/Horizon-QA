@@ -21,4 +21,13 @@ public final class LiveExampleTests {
         helper.assertEquals(32, new ItemStack(LiveCounterItem.INSTANCE).getMaxStackSize(), "Live counter stack limit");
         helper.succeed();
     }
+
+    @GameTest(template = "live_counter")
+    public static void preparedCounterChest(GameTestHelper helper) {
+        helper.assertBlockPresent(Blocks.stone, "stone");
+        helper.assertBlockPresent(Blocks.chest, "chest");
+        helper.insertItem("chest", new ItemStack(LiveCounterItem.INSTANCE, 4));
+        helper.assertInventoryCount("chest", new ItemStack(LiveCounterItem.INSTANCE), 4);
+        helper.succeed();
+    }
 }

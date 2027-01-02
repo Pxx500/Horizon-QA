@@ -25,6 +25,7 @@ Find the pinned HQA dependency, the module that launches Minecraft, the nearest 
 | Formation, recipes or EU | [GregTech guide](gtnh-api.md) and [negative assertions](negative-tests.md) |
 | GUI input or rendering | [Client scenarios](client-tests.md) and [live targets](client-input.md) |
 | Synchronization between players | [Multiplayer scenario](multiplayer.md) |
+| Interactive Live exploration and continuation | [Live test sessions](live-testing.md#continue-a-live-scenario-interactively) |
 | Human inspection without a verdict | [Manual lab](manual-labs.md) |
 
 ## 2. Establish what the test can prove

@@ -464,6 +464,56 @@ public class SequenceRunnerTest {
         assertEquals("maxTicks must be greater than zero", failure.getMessage());
     }
 
+    @Test
+    public void resumeAtSchedulesStartEndAndIdleRelativeToOriginAcrossActions() {
+        GameTestInstance instance = new GameTestInstance(null, 0, 0, 0);
+        SequenceRunner sequence = new SequenceRunner(instance);
+        java.util.List<String> log = new java.util.ArrayList<>();
+
+        sequence.thenExecuteAtStart("prep start", () -> log.add("prep-start@1"))
+            .thenExecuteAtEnd("prep end", () -> log.add("prep-end@1"));
+        sequence.tick(1, TestPhase.START);
+        sequence.tick(1, TestPhase.END);
+
+        // Action 1 resumes at tick 10 with leading idle + START
+        sequence.resumeAt(10);
+        sequence.thenIdle(2)
+            .thenExecuteAtStart("act1 start", () -> log.add("act1-start@13"))
+            .thenExecuteAtEnd("act1 end", () -> log.add("act1-end@13"));
+        for (int t = 11; t <= 12; t++) {
+            sequence.tick(t, TestPhase.START);
+            sequence.tick(t, TestPhase.END);
+        }
+        assertEquals(java.util.Arrays.asList("prep-start@1", "prep-end@1"), log);
+        sequence.tick(13, TestPhase.START);
+        assertEquals(java.util.Arrays.asList("prep-start@1", "prep-end@1", "act1-start@13"), log);
+        sequence.tick(13, TestPhase.END);
+        assertEquals(java.util.Arrays.asList("prep-start@1", "prep-end@1", "act1-start@13", "act1-end@13"), log);
+
+        // Action 2 resumes at tick 20 with leading idle + END
+        sequence.resumeAt(20);
+        sequence.thenIdle(3)
+            .thenExecuteAtEnd("act2 end", () -> log.add("act2-end@23"));
+        sequence.tick(21, TestPhase.END);
+        sequence.tick(22, TestPhase.END);
+        assertEquals(4, log.size());
+        sequence.tick(23, TestPhase.END);
+        assertEquals(5, log.size());
+        assertEquals("act2-end@23", log.get(4));
+
+        // Action 3 resumes at tick 30 with no leading idle: START and END run at tick 31, END->START still rejected
+        sequence.resumeAt(30);
+        sequence.thenExecuteAtEnd("act3 end", () -> log.add("act3-end@31"));
+        assertThrows(IllegalStateException.class, () -> sequence.thenExecuteAtStart("bad", () -> {}));
+        assertThrows(IllegalStateException.class, () -> sequence.resumeAt(31));
+        sequence.tick(31, TestPhase.END);
+        assertEquals("act3-end@31", log.get(5));
+        assertEquals(
+            8,
+            sequence.stepResults()
+                .size());
+    }
+
     private static GameTestInstance instance(String id, String methodName, int timeoutTicks) throws Exception {
         Method method = TestDefinitions.class.getMethod(methodName, GameTestHelper.class);
         GameTestDefinition definition = new GameTestDefinition(id, method, "", timeoutTicks, "", true, 0);

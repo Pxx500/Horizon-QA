@@ -331,7 +331,10 @@ public final class ClientScenario {
         return client("register client cleanup", c -> c.afterTest(() -> cleanup.accept(c)));
     }
 
-    /** Appends the existing success step and closes this authoring chain */
+    /**
+     * Appends the existing success step and closes this authoring chain. In an interactive live scenario,
+     * this ends the current preparation or action body and settles the scenario back to {@code READY}
+     */
     public void succeed() {
         checkOpen();
         checkNoPendingOptions();

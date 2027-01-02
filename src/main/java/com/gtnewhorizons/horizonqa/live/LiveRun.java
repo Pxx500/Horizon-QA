@@ -19,9 +19,11 @@ import com.gtnewhorizons.horizonqa.HorizonQAProperties;
 import com.gtnewhorizons.horizonqa.HorizonQAProperties.SelectorParseResult;
 import com.gtnewhorizons.horizonqa.api.TickProfile;
 import com.gtnewhorizons.horizonqa.internal.GameTestCatalog;
+import com.gtnewhorizons.horizonqa.internal.GameTestDefinition;
 import com.gtnewhorizons.horizonqa.internal.GameTestRegistry;
 import com.gtnewhorizons.horizonqa.internal.GameTestSelection;
 import com.gtnewhorizons.horizonqa.internal.HeldCells;
+import com.gtnewhorizons.horizonqa.internal.MultiplayerFiles;
 import com.gtnewhorizons.horizonqa.internal.ReportedRun;
 import com.gtnewhorizons.horizonqa.internal.RunOptions;
 import com.gtnewhorizons.horizonqa.internal.TestCell;
@@ -39,8 +41,14 @@ final class LiveRun {
 
     private final LiveProtocol protocol;
     final LiveRequest request;
+    final boolean interactive;
+    private LiveRequest outstandingRequest;
+    private boolean finishing;
+    private String testId;
+    private int defaultTimeoutTicks;
     private TickProfile profile;
     private LiveReload.Batch batch = new LiveReload.Batch();
+    private LiveReload.Batch actionBatch;
     private final Map<String, String> snapshots = new LinkedHashMap<>();
     private final RunLogBuffer logs;
     private final LongSupplier tick;
@@ -69,14 +77,63 @@ final class LiveRun {
     @FunctionalInterface
     interface Completion {
 
-        void complete(String json, List<TestCell> swept, HeldCells held);
+        void complete(String liveJson, List<TestCell> swept, HeldCells held);
     }
 
-    LiveRun(LiveProtocol protocol, LiveRequest request, RunLogBuffer logs, LongSupplier tick) {
+    LiveRun(LiveProtocol protocol, LiveRequest request, boolean interactive, RunLogBuffer logs, LongSupplier tick) {
         this.logs = logs;
         this.tick = tick;
         this.protocol = protocol;
         this.request = request;
+        this.interactive = interactive;
+        this.outstandingRequest = request;
+    }
+
+    LiveRequest outstandingRequest() {
+        return outstandingRequest;
+    }
+
+    boolean hasOutstandingRequest() {
+        return outstandingRequest != null;
+    }
+
+    void clearOutstandingRequest() {
+        outstandingRequest = null;
+    }
+
+    void beginAction(LiveRequest actRequest, LiveReload.Batch batch) {
+        outstandingRequest = actRequest;
+        actionBatch = batch;
+    }
+
+    void beginFinish(LiveRequest finishRequest) {
+        outstandingRequest = finishRequest;
+        actionBatch = null;
+        finishing = true;
+    }
+
+    boolean isFinishing() {
+        return finishing;
+    }
+
+    String testId() {
+        return testId;
+    }
+
+    int defaultTimeoutTicks() {
+        return defaultTimeoutTicks;
+    }
+
+    ClassPlan preparationPlan() {
+        return batch.plan;
+    }
+
+    LiveReload.Batch replyBatch() {
+        return actionBatch != null ? actionBatch : batch;
+    }
+
+    void clearActionBatch() {
+        actionBatch = null;
     }
 
     String failure(LiveCode code, String message) {
@@ -90,6 +147,18 @@ final class LiveRun {
     void start(GameTestCatalog startup, LiveReload reload, boolean keep, ProfileOptions profiling,
         BiConsumer<WorldServer, List<TestCell>> sweep, Runnable beforeStart, Completion done)
         throws IOException, RequestException {
+        if (interactive) {
+            if (profiling != null) {
+                throw new RequestException(
+                    LiveCode.INVALID_REQUEST,
+                    "Interactive mode cannot be combined with profiling");
+            }
+            if (MultiplayerFiles.server()) {
+                throw new RequestException(
+                    LiveCode.INVALID_REQUEST,
+                    "Interactive mode is not supported in multiplayer sessions");
+            }
+        }
         String tests = request.tests();
         SelectorParseResult selectors = HorizonQAProperties.parseSelectors(tests);
         if (!selectors.issues()
@@ -125,6 +194,20 @@ final class LiveRun {
         }
         if (selection.selectedTests()
             .isEmpty()) throw new RequestException(LiveCode.NO_TESTS_MATCHED, "No valid tests matched");
+        if (interactive && selection.selectedTests()
+            .size() != 1) {
+            throw new RequestException(
+                LiveCode.INVALID_REQUEST,
+                "Interactive mode requires exactly one selected test, matched " + selection.selectedTests()
+                    .size());
+        }
+        if (selection.selectedTests()
+            .size() == 1) {
+            GameTestDefinition selected = selection.selectedTests()
+                .get(0);
+            testId = selected.getTestId();
+            defaultTimeoutTicks = selected.getTimeoutTicks();
+        }
 
         Path dir = Files.createDirectory(protocol.run(request.seq()));
         OverlayResourceLoader resources = new OverlayResourceLoader(
@@ -136,7 +219,8 @@ final class LiveRun {
             dir.toFile(),
             protocol.sessionId + "-" + request.seq(),
             resources,
-            keep ? (instance, cell) -> captureFailure(cell) : null);
+            keep ? (instance, cell) -> captureFailure(cell) : null,
+            interactive);
         ReportedRun run = ReportedRun
             .live(catalog, selection.selectedTests(), options, sweep, (result, cells, failed) -> {
                 HeldCells held = failed.isEmpty() ? null : new HeldCells(failed, snapshots);
@@ -151,15 +235,10 @@ final class LiveRun {
                 boolean interrupted = result.issues()
                     .stream()
                     .anyMatch(issue -> "EXECUTION_ABORTED".equals(issue.kind()));
-                done.complete(
-                    protocol.reply(
-                        request,
-                        interrupted ? LiveCode.RUN_INTERRUPTED : LiveCode.OK,
-                        interrupted ? "Reported run was interrupted" : null,
-                        batch.warnings,
-                        data),
-                    cells,
-                    held);
+                LiveCode code = interrupted ? LiveCode.RUN_INTERRUPTED : LiveCode.OK;
+                String message = interrupted ? "Reported run was interrupted" : null;
+                if (interactive) data.addProperty("interactive", true);
+                done.complete(protocol.reply(request, code, message, replyBatch().warnings, data), cells, held);
             });
         beforeStart.run();
         if (profiling != null) {

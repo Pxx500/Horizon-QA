@@ -198,7 +198,7 @@ public final class StatusJsonReporter {
         return out;
     }
 
-    private static JsonObject step(StepResult step) {
+    public static JsonObject step(StepResult step) {
         JsonObject out = new JsonObject();
         out.addProperty("index", step.index());
         out.addProperty("label", step.label());
@@ -248,13 +248,8 @@ public final class StatusJsonReporter {
             if (timeout.progressTicks() != null) out.addProperty("progressTicks", timeout.progressTicks());
             if (timeout.durationTicks() != null) out.addProperty("durationTicks", timeout.durationTicks());
         }
-        if (resultCase.failed() || resultCase.timedOut()) {
-            for (StepResult step : resultCase.steps()) {
-                if ("FAILED".equals(step.status())) {
-                    out.addProperty("stepIndex", step.index());
-                    break;
-                }
-            }
+        if ((resultCase.failed() || resultCase.timedOut()) && resultCase.failedStepIndex() > 0) {
+            out.addProperty("stepIndex", resultCase.failedStepIndex());
         }
         JsonArray events = new JsonArray();
         for (FailureDiagnostic.Event event : diagnostic.recentEvents()) {

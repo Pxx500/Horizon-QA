@@ -55,7 +55,7 @@ python3 /path/to/unpacked/tools/hqa-live.py run --session-dir build/live --tests
 python3 /path/to/unpacked/tools/hqa-live.py stop --session-dir build/live
 ```
 
-Verify the final result with a fresh supervised launch. See the [live session guide](https://www.gtnewhorizons.com/Horizon-QA/guide/live-testing/) for clients, multiplayer, FullPack, pausing and inspection.
+For interactive exploration of a single concrete case in a private session, pass `--interactive` to `run`, continue the open instance with `act --seq <run> --action <class.method> --test-sources <dir>`, and close it with `finish --seq <run>`. Verify the final result with a fresh supervised launch. See the [live session guide](https://www.gtnewhorizons.com/Horizon-QA/guide/live-testing/) for clients, interactive continuation, multiplayer, FullPack, pausing and inspection.
 
 ## Storage and deadlines
 

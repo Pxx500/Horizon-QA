@@ -4,9 +4,29 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import java.io.File;
+
 import org.junit.Test;
 
 public class ClientSessionTest {
+
+    @Test
+    public void cancelledHoldNeverPressesItsKey() {
+        ClientSession session = new ClientSession(new File("unused"), ignored -> {});
+        boolean[] resolved = { false };
+        session.hold(settings -> {
+            resolved[0] = true;
+            return null;
+        }, 5)
+            .cancel(false);
+        // Without the guard this reaches Minecraft, which does not exist here
+        session.operations()
+            .dispatch(ClientTaskQueue.Phase.START);
+        assertTrue(
+            session.operations()
+                .isIdle());
+        assertFalse(resolved[0]);
+    }
 
     @Test
     public void holdReassertsOnlyWhileNoScreenHasOpened() {

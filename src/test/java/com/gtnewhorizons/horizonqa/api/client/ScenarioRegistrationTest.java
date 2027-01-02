@@ -1,12 +1,18 @@
 package com.gtnewhorizons.horizonqa.api.client;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 
 import org.junit.Test;
 
 import com.gtnewhorizons.horizonqa.api.GameTestHelper;
 import com.gtnewhorizons.horizonqa.api.TestPos;
+import com.gtnewhorizons.horizonqa.client.ClientSession;
 import com.gtnewhorizons.horizonqa.internal.GameTestDefinition;
 import com.gtnewhorizons.horizonqa.internal.GameTestInstance;
 import com.gtnewhorizons.horizonqa.internal.SequenceRunner;
@@ -143,5 +149,77 @@ public class ScenarioRegistrationTest {
             sequence.stepResults()
                 .get(0)
                 .operation());
+    }
+
+    @Test
+    public void interactiveActionsReuseTheSameClientSessionAndRejectDoubleScenarioInOneBody() throws Exception {
+        String prevMpClient = System.setProperty("horizonqa.multiplayer.client", "Alice");
+        Field activeField = ClientSession.class.getDeclaredField("active");
+        activeField.setAccessible(true);
+        try {
+            Method prep = InteractiveClientActions.class.getMethod("prep", GameTestHelper.class);
+            GameTestDefinition def = new GameTestDefinition("test:clientInteractive", prep, "", 200, "", true, 0);
+            GameTestInstance instance = new GameTestInstance(def, 0, 0, 0);
+            instance.enableInteractive();
+            InteractiveClientActions.firstClient = null;
+            InteractiveClientActions.secondClient = null;
+
+            instance.start(null);
+            instance.tickStart();
+            instance.tickEnd();
+            assertTrue(instance.isInteractiveReady());
+            ClientSession attached = (ClientSession) activeField.get(null);
+            assertSame(
+                InteractiveClientActions.firstClient,
+                ClientSession.attachedClient(InteractiveClientActions.helper));
+
+            Method act = InteractiveClientActions.class.getMethod("act", GameTestHelper.class);
+            instance.runInteractiveAction("InteractiveClientActions.act", act, 200);
+            instance.tickStart();
+            instance.tickEnd();
+            assertTrue(instance.isInteractiveReady());
+            assertSame(attached, activeField.get(null));
+            assertSame(InteractiveClientActions.firstClient, InteractiveClientActions.secondClient);
+
+            // Second ClientTest.scenario in the same action body still throws
+            Method doubleCall = InteractiveClientActions.class.getMethod("doubleCall", GameTestHelper.class);
+            instance.runInteractiveAction("InteractiveClientActions.doubleCall", doubleCall, 200);
+            assertEquals(
+                "FAILED",
+                instance.interactive()
+                    .lastBodyResult()
+                    .outcome());
+        } finally {
+            activeField.set(null, null);
+            if (prevMpClient == null) System.clearProperty("horizonqa.multiplayer.client");
+            else System.setProperty("horizonqa.multiplayer.client", prevMpClient);
+        }
+    }
+
+    public static final class InteractiveClientActions {
+
+        static GameTestHelper helper;
+        static Object firstClient;
+        static Object secondClient;
+
+        public static void prep(GameTestHelper h) {
+            helper = h;
+            ClientTest.scenario(h)
+                .server("prep step", () -> {})
+                .succeed();
+            firstClient = ClientSession.attachedClient(h);
+        }
+
+        public static void act(GameTestHelper h) {
+            ClientTest.scenario(h)
+                .server("action step", () -> {})
+                .succeed();
+            secondClient = ClientSession.attachedClient(h);
+        }
+
+        public static void doubleCall(GameTestHelper h) {
+            ClientTest.scenario(h);
+            ClientTest.scenario(h);
+        }
     }
 }

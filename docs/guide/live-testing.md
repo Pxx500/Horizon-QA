@@ -73,7 +73,7 @@ For the integrated client use `--client --client-task :runFullPack` in place of 
 
 Use `shared-run` for trusted callers on the same machine testing one mod build. Choose a separate `--shared-dir` per runtime configuration. The first caller supplies the launch options and `--mod-classes`. Later calls can omit them to reuse the saved configuration. Explicit launch options must match the running session.
 
-Keep permanent regression tests in the mod's test layout. For disposable tests, give each agent a Git-excluded `AI/live-tests/<task>/` directory and unique class names. Put Java sources and optional `assets/<namespace>/horizonqastructures/` resources under that directory. Check the directory with `git check-ignore` before using it. Separate scratch tests are available only with `shared-run`. Private FullPack sessions watch the mod JAR directly.
+Keep permanent regression tests in the mod's test layout. For disposable tests, give each agent a Git-excluded `AI/live-tests/<task>/` directory and unique class names. Put Java sources and optional `assets/<namespace>/horizonqastructures/` resources under that directory. Check the directory with `git check-ignore` before using it. Both `shared-run` and private `run`/`act` support `--test-sources` and `--scratch-project`. Private FullPack sessions watch the mod JAR directly and also reobfuscate `--test-sources` when supplied.
 
 Choose exactly one input per call. Use `--test-sources` to compile the directory against the selected Gradle project's main output and compile classpath. The project defaults to `:`. Pass `--scratch-project :examples` on each call that needs the examples subproject. Use `--test-classes` for separately compiled directories or JARs.
 
@@ -167,7 +167,7 @@ python tools/hqa-live.py inspect --session-dir build/live
 python tools/hqa-live.py release --session-dir build/live
 ```
 
-`pause` stops between whole server ticks while the integrated client keeps rendering. `step` advances 1 to 12,000 complete ticks at normal speed and pauses again (add `--inspect-test-id` or `--inspect-box` for a before/after diff). `inspect` writes `inspect/<sequence>.json` and supports `--box`, `--test-id`, `--label`, `--include` (`blocks,tileEntities,entities,players,logs`) and `--max-blocks` (1 to 16,384). Snapshots retain the last 200 log lines. The `logsTruncated` flag reports omitted logs separately from `truncated` for world data. In a step diff, `logsTruncated` refers only to new lines during the step.
+`pause` stops between whole server ticks while the integrated client keeps rendering. The automated client player is held too, so a long pause does not use up potion effects on resume. `step` advances 1 to 12,000 complete ticks at normal speed and pauses again (add `--inspect-test-id` or `--inspect-box` for a before/after diff). `inspect` writes `inspect/<sequence>.json` and supports `--box`, `--test-id`, `--label`, `--include` (`blocks,tileEntities,entities,players,logs`) and `--max-blocks` (1 to 16,384). Snapshots retain the last 200 log lines. The `logsTruncated` flag reports omitted logs separately from `truncated` for world data. In a step diff, `logsTruncated` refers only to new lines during the step.
 
 With `--keep-on-failure`, failed, timed-out and errored cells stay loaded after normal cleanup, batch hooks and reporting, with pre-cleanup `failure-state.json` paths in `data.held.failureSnapshots`. A step ends at the tick that leaves failures held. `status` reports `data.heldCellCount` even after `resume`. `release` (or the next `run` or `stop`) sweeps held cells, releases chunk tickets and resumes.
 
@@ -189,6 +189,71 @@ python tools/hqa-live.py reclaim --session-dir build/live-client
 `step --client-diff` (protocol argument `clientDiff: true`) selects the single active or held cell by default. Use `--inspect-test-id` or `--inspect-box` to choose a target and also get the usual server diff. After the server pauses again, the client gets two ticks to process updates. The last server tick can still have unsent changes. A value appears in `data.clientDiff.mismatches` only if it differs from **both** server snapshots. Each entry identifies the position or slot and gives `before`, `after` and `client` values.
 
 The comparison covers block names, metadata and tile entity classes, main inventory, armor and networked container slots. It compares item registry names, stack sizes and metadata. Tile NBT, item tags and the client-only creative catalog are excluded. Check `unobservedBlocks` and `unobservedCount` alongside `mismatchCount`. Unloaded positions are unobserved. When the client has no world or is outside the Overworld, all scanned blocks are unobserved. The client comparison counts air toward `--max-blocks` (default 2,048, maximum 16,384) and reports `truncated` if the selection exceeds that budget. Client reads time out after five seconds. Overlapping operations return `BUSY` while a read is pending. `status` and `stop` remain available.
+
+## Continue a live scenario interactively
+
+Use `--interactive` on a private session to keep a single concrete test open after preparation finishes. The fixture, world, player, open GUI, container, `GameTestHelper`, sequence scheduler and client session remain alive across `act` calls without rerunning setup or interim cleanup. Interactive continuation is private-only (not available with `shared-run` or `--players`) and cannot be combined with profiling.
+
+An interactive pass is exploratory evidence. Always verify the final permanent test in a [fresh supervised launch](client-tools.md).
+
+### Prepare, inspect, act and finish
+
+Use a selector that resolves to exactly one test. Replace `1` below with the run sequence from `data.scenario.seq`. The examples module provides `horizonqaexamples:LiveExampleTests.preparedCounterChest`, which places a chest containing a stack of four `LiveCounterItem` items and calls `helper.succeed()`.
+
+```sh
+python tools/hqa-live.py run --session-dir build/live \
+    --tests horizonqaexamples:LiveExampleTests.preparedCounterChest --interactive
+python tools/hqa-live.py inspect --session-dir build/live --test-id horizonqaexamples:LiveExampleTests.preparedCounterChest --label chest
+python tools/hqa-live.py act --session-dir build/live --seq 1 \
+    --action scratch.AddCounters.run --test-sources AI/live-tests/explore \
+    --scratch-project :examples --timeout-ticks 200
+python tools/hqa-live.py act --session-dir build/live --seq 1 \
+    --action scratch.VerifyCounters.run --test-sources AI/live-tests/explore \
+    --scratch-project :examples
+python tools/hqa-live.py finish --session-dir build/live --seq 1
+```
+
+Each action is a `public static void method(GameTestHelper helper)` method in a **new class** under `--test-sources` (or already on the classpath). No `@GameTest` annotation is required, and `helper.succeed()` or `ClientTest.scenario(helper)...succeed()` ends the current action. Only `finish` closes the case after a successful action.
+
+```java title="AI/live-tests/explore/scratch/AddCounters.java"
+package scratch;
+
+import net.minecraft.item.ItemStack;
+import com.gtnewhorizons.horizonqa.api.GameTestHelper;
+import com.gtnewhorizons.horizonqa.examples.live.LiveCounterItem;
+
+public final class AddCounters {
+    public static void run(GameTestHelper helper) {
+        helper.insertItem("chest", new ItemStack(LiveCounterItem.INSTANCE, 4));
+        helper.succeed();
+    }
+}
+```
+
+```java title="AI/live-tests/explore/scratch/VerifyCounters.java"
+package scratch;
+
+import net.minecraft.item.ItemStack;
+import com.gtnewhorizons.horizonqa.api.GameTestHelper;
+import com.gtnewhorizons.horizonqa.examples.live.LiveCounterItem;
+
+public final class VerifyCounters {
+    public static void run(GameTestHelper helper) {
+        helper.startSequence()
+            .thenExecute("check total", () ->
+                helper.assertInventoryCount("chest", new ItemStack(LiveCounterItem.INSTANCE), 8))
+            .thenSucceed();
+    }
+}
+```
+
+### Add-only loading, timing and failure retention
+
+- **Add-only class loading:** `act` allows new classes and repeating unchanged actions. A newly added class can change until the JVM loads it. Editing a loaded class or any class from the launch baseline is rejected with `INVALID_STATE` before invocation, keeping its cleanup lambdas intact and leaving the scenario open in `READY`. Restore that source and put the change in a new class. Mod edits require `finish` and a new `run`. A new class also needs a name that is not already on the runtime classpath, otherwise the request returns `INVALID_STATE`. Structure changes keep the preparation overlay and emit `RESOURCE_NOT_RELOADED`.
+- **Dev and FullPack scratch compilation:** Private `run` and `act` reuse the same `hqaScratchJar` (development) or `reobfHqaScratchJar` (FullPack) compilation path as `shared-run`, staging watched outputs together with the scratch JAR so the JVM planner still detects mod edits. Compilation runs before reserving a request. A compile error leaves a paused world at the same tick.
+- **Pausing and budgets:** After preparation or an action finishes, Horizon-QA waits up to 100 ticks for any in-flight client gesture to settle before pausing in `READY` (if settling never becomes idle, the case ends with `CLIENT_SETTLE_TIMEOUT`). While paused, rendering, `inspect --gui`, `step`, `resume` and `command` continue working. Each action gets its own `--timeout-ticks` budget (defaulting to the test's timeout).
+- **Failure retention and recovery:** Interactive runs always hold the first assertion, exception or timeout before cleanup so you can inspect the open world or GUI and run diagnostic actions (`helper.hasFailed()` returns `true`). Later passing, failing or skipped diagnostic actions cannot replace the original failure; `finish` reports the original result using the usual exit codes (`1` for required failures, `0` for optional failures, `2` for infrastructure errors) and runs cleanup once. A failed assumption with no prior failure skips and finishes immediately. `onEachTick` callbacks from preparation and earlier actions keep running and can fail a later action, but cannot make it succeed. Calling `finish` during an active action aborts execution and exits `2`.
+- **Sequence safety and retries:** `--seq` must match the open interactive run. After a CLI timeout, use `wait --seq <request>` instead of resubmitting (`act --no-wait` prints the sequence immediately). Repeating `finish --seq <run>` after completion returns the stored verified result so a lost reply is recoverable. `status` includes a `data.scenario` object (`seq`, `testId`, `phase`, `verdict`, `actions`). Before the first failure, the verdict is `RUNNING` during execution and `PASSED` at `READY`. Only the final report confirms the result after cleanup. `restart --rerun` repeats preparation only and refuses runs that used `--test-sources`.
 
 ## Hand control to a player
 

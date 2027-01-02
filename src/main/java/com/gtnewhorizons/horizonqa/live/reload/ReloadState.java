@@ -1,6 +1,7 @@
 package com.gtnewhorizons.horizonqa.live.reload;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.net.URL;
 import java.nio.file.Files;
@@ -26,6 +27,7 @@ import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 
 import com.google.common.hash.Hashing;
+import com.google.common.io.ByteStreams;
 import com.gtnewhorizons.horizonqa.api.annotation.GameTestHolder;
 import com.gtnewhorizons.horizonqa.report.AtomicReportWriter;
 
@@ -146,6 +148,10 @@ public final class ReloadState {
         return stagedDynamic.size() + definedDynamic.size();
     }
 
+    public boolean isDefinedDynamic(String name) {
+        return definedDynamic.containsKey(name);
+    }
+
     Set<String> stagedNames() {
         return Collections.unmodifiableSet(stagedDynamic.keySet());
     }
@@ -204,6 +210,23 @@ public final class ReloadState {
                     .get(name));
         }
         return Optional.empty();
+    }
+
+    /** Whether an older class on the runtime classpath would load in place of this dynamic class. */
+    public static boolean isShadowed(ClassLoader loader, String name, byte[] bytes, Path directory) throws IOException {
+        String resource = name.replace('.', '/') + ".class";
+        URL existing = loader == null ? null : loader.getResource(resource);
+        // Path URIs start with file:/// but class loader URLs with file:/, so compare URLs
+        if (existing == null || existing.toExternalForm()
+            .equals(
+                directory.resolve(resource)
+                    .toUri()
+                    .toURL()
+                    .toExternalForm()))
+            return false;
+        try (InputStream input = existing.openStream()) {
+            return !Arrays.equals(bytes, ByteStreams.toByteArray(input));
+        }
     }
 
     private static void publish(Path directory, LaunchClassLoader loader, String name, byte[] bytes)

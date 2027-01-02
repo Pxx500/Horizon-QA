@@ -26,6 +26,7 @@ import com.github.bsideup.jabel.Desugar;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
+import com.gtnewhorizons.horizonqa.internal.InteractiveScenario;
 import com.gtnewhorizons.horizonqa.live.LiveProtocol.LiveRequest;
 
 /** Filesystem polling and status remain available even while a world tick is stalled. */
@@ -47,19 +48,22 @@ final class LiveMailbox implements AutoCloseable {
         0,
         0,
         0,
+        null,
         null);
     private volatile boolean closed;
     private boolean stopRequested;
 
     @Desugar
     record StatusSnapshot(String state, Long activeSeq, long tick, long lastTickNanos, Thread serverThread,
-        int completedRuns, int redefinedClassCount, int dynamicClassCount, int heldCellCount, String breakpoint) {
+        int completedRuns, int redefinedClassCount, int dynamicClassCount, int heldCellCount, String breakpoint,
+        InteractiveScenario.Snapshot scenario) {
 
         JsonObject data(boolean threads) {
             JsonObject data = new JsonObject();
             data.addProperty("state", state);
             data.addProperty("activeSeq", activeSeq);
             if (breakpoint != null) data.addProperty("breakpoint", breakpoint);
+            if (scenario != null) data.add("scenario", LiveProtocol.scenarioSummary(scenario));
             data.addProperty("tick", tick);
             data.addProperty("completedRuns", completedRuns);
             data.addProperty("heldCellCount", heldCellCount);
@@ -228,5 +232,19 @@ final class LiveMailbox implements AutoCloseable {
         }
         if (interrupted) Thread.currentThread()
             .interrupt();
+        LiveRequest abandoned;
+        while ((abandoned = commands.poll()) != null) {
+            if (abandoned.seq() == 0) continue;
+            boolean stop = "stop".equals(abandoned.command());
+            try {
+                protocol.respond(
+                    abandoned,
+                    stop ? LiveCode.OK : LiveCode.RUN_INTERRUPTED,
+                    stop ? null : "Live session closed before the request started",
+                    new JsonObject());
+            } catch (IOException failure) {
+                LOG.error("Cannot reply to an abandoned live request", failure);
+            }
+        }
     }
 }
