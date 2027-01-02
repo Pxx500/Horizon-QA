@@ -150,10 +150,6 @@ public final class ReloadState {
         return definedDynamic.containsKey(name);
     }
 
-    public boolean isStagedDynamic(String name) {
-        return stagedDynamic.containsKey(name);
-    }
-
     Set<String> stagedNames() {
         return Collections.unmodifiableSet(stagedDynamic.keySet());
     }

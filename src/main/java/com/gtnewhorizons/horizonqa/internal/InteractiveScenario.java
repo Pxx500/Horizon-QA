@@ -32,6 +32,7 @@ public final class InteractiveScenario {
 
     private Phase phase = Phase.PREPARING;
     private boolean terminated;
+    private int bodyNumber;
     private int bodyTimeoutTicks;
     private int bodyElapsedTicks;
     private boolean sequenceUsedInBody;
@@ -69,6 +70,7 @@ public final class InteractiveScenario {
         if (timeoutTicks <= 0) throw new IllegalArgumentException("timeoutTicks must be greater than zero");
         currentAction = Objects.requireNonNull(action, "action");
         phase = Phase.ACTING;
+        bodyNumber++;
         bodyTimeoutTicks = timeoutTicks;
         bodyElapsedTicks = 0;
         sequenceUsedInBody = false;
@@ -100,6 +102,11 @@ public final class InteractiveScenario {
 
     void onTickStart() {
         if (isExecuting()) bodyElapsedTicks++;
+    }
+
+    /** Identifies the preparation or action that is current, so callbacks can be traced to their author. */
+    int bodyNumber() {
+        return bodyNumber;
     }
 
     int bodyTimeoutTicks() {

@@ -59,14 +59,7 @@ public final class LiveSession {
 
     private final RunLogBuffer logs = new RunLogBuffer();
 
-    // Publish one atomic state to the client thread without exposing server-owned run state
-    private enum Pause {
-        NONE,
-        ORDINARY,
-        INTERACTIVE
-    }
-
-    private volatile Pause pauseState = Pause.NONE;
+    private volatile boolean paused;
     private HeldCells held;
     private Step step;
     private String pendingBreakpoint;
@@ -435,23 +428,17 @@ public final class LiveSession {
     }
 
     private void pause() {
-        pauseState = active != null && active.interactive && !active.isFinishing() && pendingReply == null
-            ? Pause.INTERACTIVE
-            : Pause.ORDINARY;
+        paused = true;
         TickProfiler.markInterrupted();
     }
 
     private void resume() {
         breakpoint = null;
-        pauseState = Pause.NONE;
+        paused = false;
     }
 
     boolean isPaused() {
-        return pauseState != Pause.NONE;
-    }
-
-    boolean isInteractivePaused() {
-        return pauseState == Pause.INTERACTIVE;
+        return paused;
     }
 
     private JsonObject tickData() {
@@ -484,7 +471,7 @@ public final class LiveSession {
         }
         step = new Step(request, ticks, server, target, before, syncedBefore);
         breakpoint = null;
-        pauseState = Pause.NONE;
+        paused = false;
         updateStatus();
     }
 
@@ -824,7 +811,7 @@ public final class LiveSession {
             }, this::completed);
             if (pendingReply == null) {
                 if (startPaused) pause();
-                else pauseState = Pause.NONE;
+                else paused = false;
             }
             updateStatus();
         } catch (LiveProtocol.RequestException rejection) {

@@ -3,6 +3,7 @@ package com.gtnewhorizons.horizonqa.live;
 import static com.gtnewhorizons.horizonqa.live.LiveMailboxTest.await;
 import static com.gtnewhorizons.horizonqa.live.LiveProtocolTest.read;
 import static com.gtnewhorizons.horizonqa.live.LiveProtocolTest.request;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
@@ -115,7 +116,7 @@ public class LiveInteractiveSessionTest {
     public void interactiveRunActAndFinishPreserveHelperStateFailureAndLostFinishRecovery() throws Exception {
         // Need MinecraftServer.getServer() for ReportedRun.runBatch -> mock via a direct ReportedRun is avoided;
         // verify through reload/protocol + direct instance when no MinecraftServer is running.
-        assertFalse(LiveGate.isInteractivePaused());
+        assertFalse(LiveGate.isPaused());
         // Reject act/finish when no scenario is open
         assertEquals(
             "INVALID_STATE",
@@ -140,8 +141,7 @@ public class LiveInteractiveSessionTest {
     }
 
     @Test
-    public void addOnlyReloadAcceptsNewAndUnchangedRejectsLoadedAndStagedEditsAndPreservesStagedClasses()
-        throws Exception {
+    public void addOnlyReloadAcceptsNewUnchangedAndUnloadedClassesAndRejectsLoadedEdits() throws Exception {
         Path root = folder.newFolder("reload")
             .toPath();
         LiveProtocol p = new LiveProtocol(root, "s");
@@ -191,8 +191,7 @@ public class LiveInteractiveSessionTest {
             rejected.getMessage()
                 .contains("demo.ExistingMod"));
 
-        // 3. Previously staged dynamic class is preserved (removedDynamicClasses stays empty) and editing it is
-        // rejected
+        // 3. A staged class is preserved when omitted and stays editable until the JVM loads it
         byte[] helperV1 = emptyClass("scratch/CleanupHelper", false);
         byte[] helperV2 = emptyClass("scratch/CleanupHelper", true);
         java.lang.reflect.Method recordPublished = ReloadState.class
@@ -207,20 +206,34 @@ public class LiveInteractiveSessionTest {
             omitStaged.plan.removedDynamicClasses()
                 .isEmpty());
 
-        // Editing scratch.CleanupHelper in stage 4 must be rejected with INVALID_STATE
         Path stage4 = Files.createDirectories(
             p.stage(4)
                 .resolve("test/scratch"));
         Files.write(stage4.resolve("CleanupHelper.class"), helperV2);
         LiveReload.Batch editStaged = new LiveReload.Batch();
-        LiveProtocol.RequestException stagedRejected = assertThrows(
+        // This JVM has no live agent, so an accepted plan stops at the agent check
+        LiveProtocol.RequestException agentRequired = assertThrows(
             LiveProtocol.RequestException.class,
             () -> editStaged
                 .prepareAddOnly(p, new LiveProtocol.LiveRequest(4, "act", new JsonObject()), state, prepPlan));
-        assertEquals(LiveCode.INVALID_STATE, stagedRejected.code);
         assertTrue(
-            stagedRejected.getMessage()
-                .contains("scratch.CleanupHelper"));
+            agentRequired.getMessage()
+                .contains("live agent"));
+        assertArrayEquals(
+            helperV2,
+            editStaged.plan.dynamicClasses()
+                .get("scratch.CleanupHelper"));
+
+        state.reconcileDynamic("scratch.CleanupHelper"::equals);
+        LiveReload.Batch editDefined = new LiveReload.Batch();
+        LiveProtocol.RequestException definedRejected = assertThrows(
+            LiveProtocol.RequestException.class,
+            () -> editDefined
+                .prepareAddOnly(p, new LiveProtocol.LiveRequest(4, "act", new JsonObject()), state, prepPlan));
+        assertEquals(LiveCode.INVALID_STATE, definedRejected.code);
+        assertTrue(
+            definedRejected.getMessage()
+                .contains("scratch.CleanupHelper. Restore its source"));
 
         // 4. Structure changes emit RESOURCE_NOT_RELOADED while unchanged prep overlay emits no warning
         Path stage5 = Files.createDirectories(
@@ -249,7 +262,7 @@ public class LiveInteractiveSessionTest {
             return GameTestRunner.isBatchActive() || Files.exists(protocol.replyFile(runSeq));
         });
         assertTrue(GameTestRunner.isBatchActive());
-        assertTrue(LiveGate.isInteractivePaused());
+        assertTrue(LiveGate.isPaused());
 
         JsonObject status = dispatch("status", "{}").getAsJsonObject("data");
         assertTrue(status.has("scenario"));
@@ -291,7 +304,7 @@ public class LiveInteractiveSessionTest {
                 .getAsString());
 
         LiveGate.shutdown("stop", null);
-        assertFalse(LiveGate.isInteractivePaused());
+        assertFalse(LiveGate.isPaused());
         assertEquals(
             "RUN_INTERRUPTED",
             read(protocol.replyFile(runSeq)).get("code")
@@ -452,7 +465,7 @@ public class LiveInteractiveSessionTest {
         throws Exception {
         // 1. run --interactive reaches READY, pauses, and replies with scenario summary
         int runSeq = startInteractiveReady("prepared");
-        assertTrue(LiveGate.isInteractivePaused());
+        assertTrue(LiveGate.isPaused());
         assertEquals(1, Suite.setupCount.get());
         JsonObject runReply = read(protocol.replyFile(runSeq));
         assertEquals(
@@ -492,7 +505,7 @@ public class LiveInteractiveSessionTest {
             dispatch("status", "{}").getAsJsonObject("data")
                 .get("tick")
                 .getAsLong());
-        assertTrue(LiveGate.isInteractivePaused());
+        assertTrue(LiveGate.isPaused());
 
         // 3. Passing sequence action runs on same helper and appends new steps
         int act1 = submit("act", "{\"seq\":" + runSeq + ",\"action\":\"" + Actions.class.getName() + ".stepPass\"}");
@@ -514,7 +527,7 @@ public class LiveInteractiveSessionTest {
             act1Data.getAsJsonObject("scenario")
                 .getAsJsonArray("actions")
                 .size());
-        assertTrue(LiveGate.isInteractivePaused());
+        assertTrue(LiveGate.isPaused());
 
         // 4. Failing synchronous action holds failure in READY without running cleanup
         int act2 = submit("act", "{\"seq\":" + runSeq + ",\"action\":\"" + Actions.class.getName() + ".failSync\"}");
@@ -557,7 +570,7 @@ public class LiveInteractiveSessionTest {
             if (LiveGate.beforeTick(null)) tickOnce();
             return Files.exists(protocol.replyFile(finishSeq));
         });
-        assertFalse(LiveGate.isInteractivePaused());
+        assertFalse(LiveGate.isPaused());
         assertEquals(1, Suite.setupCount.get());
         assertEquals(1, Suite.cleanupCount.get());
         JsonObject finishReply = read(protocol.replyFile(finishSeq));
@@ -607,7 +620,7 @@ public class LiveInteractiveSessionTest {
             "{\"seq\":" + runSeq2 + ",\"action\":\"" + Actions.class.getName() + ".waitForever\"}");
         await(() -> {
             if (LiveGate.beforeTick(null)) tickOnce();
-            return !LiveGate.isInteractivePaused();
+            return !LiveGate.isPaused();
         });
         assertFalse(Files.exists(protocol.replyFile(hangingAct)));
         int abortFinish = submit("finish", "{\"seq\":" + runSeq2 + "}");
@@ -632,7 +645,7 @@ public class LiveInteractiveSessionTest {
 
         // 9. Third interactive run stopped while READY must NOT duplicate reply to runSeq3
         int runSeq3 = startInteractiveReady("prepared");
-        assertTrue(LiveGate.isInteractivePaused());
+        assertTrue(LiveGate.isPaused());
         LiveGate.shutdown("stop", null);
         assertEquals(
             "OK",

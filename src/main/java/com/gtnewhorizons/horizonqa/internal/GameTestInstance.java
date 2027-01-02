@@ -61,6 +61,7 @@ public class GameTestInstance {
     private InteractiveScenario interactive;
     private boolean inTickStart;
     private boolean clearDelayedActions;
+    private boolean inEarlierBodyCallback;
     private Throwable failureCause;
     private Throwable cleanupFailureCause;
     private String failureContext = "";
@@ -155,6 +156,15 @@ public class GameTestInstance {
         };
     }
 
+    /** Whether success and failure end the current body instead of the case. */
+    private boolean scenarioOpen() {
+        return interactive != null && !interactive.isTerminated();
+    }
+
+    private int currentBody() {
+        return interactive == null ? 0 : interactive.bodyNumber();
+    }
+
     void setSettleCondition(BooleanSupplier condition) {
         if (interactive != null) interactive.setSettleCondition(condition);
     }
@@ -206,8 +216,7 @@ public class GameTestInstance {
         } catch (IllegalAccessException | RuntimeException | LinkageError e) {
             fail(e);
         }
-        if (interactive != null && !interactive.isTerminated()
-            && interactive.phase() == InteractiveScenario.Phase.SETTLING) {
+        if (scenarioOpen() && interactive.phase() == InteractiveScenario.Phase.SETTLING) {
             pollSettle(false);
         }
     }
@@ -306,14 +315,17 @@ public class GameTestInstance {
             for (EachTickCallback callback : callbacks) {
                 if (!callback.isEnabled()) continue;
                 try {
+                    inEarlierBodyCallback = callback.body != currentBody();
                     callback.runCallback();
                     if (status != GameTestStatus.RUNNING) return;
                 } catch (Throwable t) {
                     FatalErrors.rethrow(t);
-                    if (interactive != null && !interactive.isTerminated()) callback.disable();
+                    if (scenarioOpen()) callback.disable();
                     setFailureContext("Per-tick callback '" + callback.name + "' failed");
                     fail(t);
                     if (status != GameTestStatus.RUNNING || interactive == null) return;
+                } finally {
+                    inEarlierBodyCallback = false;
                 }
             }
         }
@@ -355,8 +367,7 @@ public class GameTestInstance {
             }
         }
 
-        if (interactive != null && !interactive.isTerminated()
-            && interactive.phase() == InteractiveScenario.Phase.SETTLING) {
+        if (scenarioOpen() && interactive.phase() == InteractiveScenario.Phase.SETTLING) {
             pollSettle(true);
         }
     }
@@ -392,8 +403,11 @@ public class GameTestInstance {
 
     public void succeed() {
         if (status != GameTestStatus.RUNNING) return;
-        if (interactive != null && !interactive.isTerminated()) {
-            if (interactive.isExecuting()) completeInteractiveBody(GameTestStatus.PASSED, null);
+        if (scenarioOpen()) {
+            // Earlier invariants may still fail an action, but only the action itself can report success
+            if (interactive.isExecuting() && !inEarlierBodyCallback) {
+                completeInteractiveBody(GameTestStatus.PASSED, null);
+            }
             return;
         }
         status = GameTestStatus.PASSED;
@@ -406,7 +420,7 @@ public class GameTestInstance {
 
     public void fail(Throwable cause) {
         if (status != GameTestStatus.RUNNING) return;
-        if (interactive != null && !interactive.isTerminated()) {
+        if (scenarioOpen()) {
             if (cause instanceof GameTestAssumptionException assumption) {
                 if (!interactive.hasFailure()) {
                     interactive.terminate();
@@ -524,7 +538,7 @@ public class GameTestInstance {
 
     private void timeout() {
         if (status != GameTestStatus.RUNNING) return;
-        int elapsed = interactive != null && !interactive.isTerminated() ? interactive.bodyElapsedTicks() : tickCount;
+        int elapsed = scenarioOpen() ? interactive.bodyElapsedTicks() : tickCount;
         String message = "Timed out after " + elapsed + " ticks";
         AssertionError lastAssertion = null;
         if (sequence != null) {
@@ -534,7 +548,7 @@ public class GameTestInstance {
             sequence.failActiveStep(tickCount);
         }
         GameTestTimeoutException timeout = new GameTestTimeoutException(message, lastAssertion);
-        if (interactive != null && !interactive.isTerminated()) {
+        if (scenarioOpen()) {
             completeInteractiveBody(GameTestStatus.TIMED_OUT, timeout);
             return;
         }
@@ -713,7 +727,7 @@ public class GameTestInstance {
     }
 
     public SequenceRunner startSequence() {
-        if (interactive != null && !interactive.isTerminated()) {
+        if (scenarioOpen()) {
             if (!interactive.isExecuting()) {
                 throw new IllegalStateException("Cannot start a sequence while the interactive scenario is idle");
             }
@@ -754,7 +768,7 @@ public class GameTestInstance {
 
     String describeProgress() {
         String phase = status.isDone() ? "cleanup"
-            : interactive != null && !interactive.isTerminated() ? "interactive " + interactive.phase() : "execution";
+            : scenarioOpen() ? "interactive " + interactive.phase() : "execution";
         double seconds = status.isDone() ? cleanupTime.snapshot()
             .seconds()
             : executionTime.snapshot()
@@ -825,6 +839,7 @@ public class GameTestInstance {
 
         private final String name;
         private final Runnable callback;
+        private final int body = currentBody();
         private boolean enabled;
         private boolean removed;
 

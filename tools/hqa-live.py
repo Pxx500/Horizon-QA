@@ -749,15 +749,13 @@ def current_shared(shared):
 def shared_compilation(args, state):
     project_root = getattr(args, "project_root", None)
     project = (project_root or (Path(state["project"]) if state else Path.cwd())).resolve()
-    if not getattr(args, "test_sources", None):
+    if not args.test_sources:
         return project, None, None
-    launch = state.get("start") if state else vars(args)
-    if launch is None:
-        launch = {}
-    task = launch.get("client_task" if launch.get("client") else "server_task") or ""
-    mods = launch.get("runtime_mod") or []
+    launch = state["start"] if state else vars(args)
+    task = launch["client_task" if launch["client"] else "server_task"] or ""
+    mods = launch["runtime_mod"]
     fullpack = bool(mods) or task.split(":")[-1].startswith("runFullPack")
-    sdk = launch.get("horizon_qa_jar")
+    sdk = launch["horizon_qa_jar"]
     for path in mods:
         jar = (project / path).resolve()
         dev = jar.with_name(jar.stem + "-dev.jar")

@@ -58,22 +58,6 @@ final class LiveMailbox implements AutoCloseable {
         int completedRuns, int redefinedClassCount, int dynamicClassCount, int heldCellCount, String breakpoint,
         InteractiveScenario.Snapshot scenario) {
 
-        StatusSnapshot(String state, Long activeSeq, long tick, long lastTickNanos, Thread serverThread,
-            int completedRuns, int redefinedClassCount, int dynamicClassCount, int heldCellCount, String breakpoint) {
-            this(
-                state,
-                activeSeq,
-                tick,
-                lastTickNanos,
-                serverThread,
-                completedRuns,
-                redefinedClassCount,
-                dynamicClassCount,
-                heldCellCount,
-                breakpoint,
-                null);
-        }
-
         JsonObject data(boolean threads) {
             JsonObject data = new JsonObject();
             data.addProperty("state", state);

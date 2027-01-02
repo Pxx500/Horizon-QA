@@ -33,12 +33,6 @@ public final class LiveGate {
         return session != null && session.isPaused();
     }
 
-    /** True only while paused with an open interactive Live scenario. */
-    public static boolean isInteractivePaused() {
-        LiveSession session = activeSession;
-        return session != null && session.isInteractivePaused();
-    }
-
     /** Counts completed ticks, including ticks without an active test runner. */
     public static void onServerTickEnd() {
         LiveSession session = activeSession;

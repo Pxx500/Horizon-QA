@@ -213,23 +213,11 @@ final class LiveReload {
                     .keySet()
                     .iterator()
                     .next();
-                String action = raw.restoredClasses()
-                    .contains(first) ? "restoring" : "redefining";
                 throw new RequestException(
                     LiveCode.INVALID_STATE,
-                    "Interactive actions are add-only; " + action
-                        + " class "
-                        + first
-                        + " requires finish and a new run");
-            }
-            for (String name : raw.dynamicClasses()
-                .keySet()) {
-                if (state.isStagedDynamic(name)) {
-                    throw new RequestException(
-                        LiveCode.INVALID_STATE,
-                        "Interactive actions are add-only; modifying staged class " + name
-                            + " requires finish and a new run");
-                }
+                    "Interactive actions cannot change loaded class " + first
+                        + (state.isDefinedDynamic(first) ? ". Restore its source and put the change in a new class"
+                            : ". Use finish and a new run"));
             }
             plan = new ClassPlan(
                 Collections.emptyMap(),

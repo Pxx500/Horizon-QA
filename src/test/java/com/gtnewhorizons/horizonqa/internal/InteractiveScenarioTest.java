@@ -356,6 +356,25 @@ public class InteractiveScenarioTest {
     }
 
     @Test
+    public void callbackFromAnEarlierBodyCannotEndALaterAction() throws Exception {
+        GameTestInstance instance = interactiveInstance("prepWithSucceedingCallback", 10);
+        instance.start(null);
+        tick(instance);
+        assertTrue(instance.isInteractiveReady());
+
+        instance.runInteractiveAction("Actions.waitThenFail", action("waitThenFail"), 10);
+        tick(instance);
+        assertFalse(instance.isInteractiveReady());
+        tick(instance);
+        tick(instance);
+        assertEquals(
+            "FAILED",
+            instance.interactive()
+                .lastBodyResult()
+                .outcome());
+    }
+
+    @Test
     public void secondStartSequenceInSameActionThrows() throws Exception {
         GameTestInstance instance = interactiveInstance("prepSync", 10);
         instance.start(null);
@@ -404,6 +423,16 @@ public class InteractiveScenarioTest {
                 helper.fail("invariant broken");
             });
             helper.succeed();
+        }
+
+        public static void prepWithSucceedingCallback(GameTestHelper helper) {
+            helper.onEachTick("done", helper::succeed);
+        }
+
+        public static void waitThenFail(GameTestHelper helper) {
+            helper.startSequence()
+                .thenIdle(2)
+                .thenExecute("check", () -> helper.fail("action check ran"));
         }
 
         public static void lateFailure(GameTestHelper helper) {

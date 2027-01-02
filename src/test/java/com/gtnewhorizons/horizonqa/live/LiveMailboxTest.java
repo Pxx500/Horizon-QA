@@ -66,6 +66,7 @@ public class LiveMailboxTest {
                     3,
                     2,
                     0,
+                    null,
                     null));
             mailbox.start();
             await(() -> Files.exists(protocol.replyFile(4)));
