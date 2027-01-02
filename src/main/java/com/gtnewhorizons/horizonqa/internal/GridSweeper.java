@@ -17,8 +17,9 @@ import net.minecraft.world.chunk.Chunk;
 import net.minecraft.world.chunk.NibbleArray;
 import net.minecraft.world.chunk.storage.ExtendedBlockStorage;
 
-import com.gtnewhorizons.horizonqa.api.gt.GTNHGameTestHelper;
 import com.gtnewhorizons.horizonqa.mixin.WorldServerAccessor;
+
+import cpw.mods.fml.common.Loader;
 
 public final class GridSweeper {
 
@@ -200,7 +201,7 @@ public final class GridSweeper {
             for (ChunkPosition pos : toRemove) {
                 TileEntity te = teMap.remove(pos);
                 if (te != null) {
-                    GTNHGameTestHelper.prepareRemoval(te);
+                    if (Loader.isModLoaded("gregtech_nh")) GTFixtureOwner.prepareForRemoval(te);
                     te.invalidate();
                 }
                 if (notifyClients) {

@@ -307,7 +307,8 @@ public class GameTestInstance {
             pollCleanup();
             return;
         }
-        if (status != GameTestStatus.RUNNING) return;
+        // An interactive command can start a test after the server's START phase.
+        if (status != GameTestStatus.RUNNING || tickCount == 0) return;
 
         if (!eachTickCallbacks.isEmpty()) {
             EachTickCallback[] callbacks = eachTickCallbacks.toArray(new EachTickCallback[0]);
@@ -475,9 +476,11 @@ public class GameTestInstance {
         }
         String label = outcome == GameTestStatus.ERROR ? "ERROR "
             : outcome == GameTestStatus.TIMED_OUT ? "TIMEOUT " : "FAILED";
-        LOG.error("{}   {} - {}", label, testIdForLog(), detail);
+        LOG.error("{}   {} - {}{}", label, testIdForLog(), optionalPrefix(outcome), detail);
+        boolean stoppedOnRequest = isExecutionAborted() && cause.getCause() == null;
         if (cause != null && !(cause instanceof GameTestAssertException)
-            && !(cause instanceof GameTestTimeoutException)) {
+            && !(cause instanceof GameTestTimeoutException)
+            && !stoppedOnRequest) {
             // Log4j's extended stack formatter can load mod classes through the wrong classloader
             LOG.error("Caused by:\n{}", ExceptionUtils.getStackTrace(cause));
         }
@@ -518,6 +521,10 @@ public class GameTestInstance {
         }
     }
 
+    private String optionalPrefix(GameTestStatus outcome) {
+        return outcome == GameTestStatus.ERROR || definition == null || definition.isRequired() ? "" : "(optional) ";
+    }
+
     private String testIdForLog() {
         return definition == null ? "<unknown>" : definition.getTestId();
     }
@@ -548,7 +555,7 @@ public class GameTestInstance {
         }
         failureCause = timeout;
         status = GameTestStatus.TIMED_OUT;
-        LOG.warn("TIMEOUT  {} - {}", definition.getTestId(), message);
+        LOG.warn("TIMEOUT  {} - {}{}", definition.getTestId(), optionalPrefix(status), message);
         finishFailure();
     }
 
