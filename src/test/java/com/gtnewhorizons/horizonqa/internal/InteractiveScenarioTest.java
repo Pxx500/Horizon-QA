@@ -117,13 +117,13 @@ public class InteractiveScenarioTest {
                 .lastBodyResult()
                 .ticks());
 
-        // Delayed action success (must not throw ConcurrentModificationException and must discard later delayed work)
+        // Delayed world effects outlive the body that started them
         Actions.currentInstance = instance;
         instance.runInteractiveAction("Actions.delayedPass", action("delayedPass"), 10);
         tick(instance);
         assertTrue(instance.isInteractiveReady());
         tick(instance);
-        assertEquals(0, Actions.spuriousDelayedRuns.get());
+        assertEquals(1, Actions.delayedEffects.get());
 
         // succeedWhen predicate success
         instance.runInteractiveAction("Actions.predicatePass", action("predicatePass"), 10);
@@ -356,22 +356,90 @@ public class InteractiveScenarioTest {
     }
 
     @Test
-    public void callbackFromAnEarlierBodyCannotEndALaterAction() throws Exception {
-        GameTestInstance instance = interactiveInstance("prepWithSucceedingCallback", 10);
+    public void earlierBodyCannotArrangeTheSuccessOfALaterAction() throws Exception {
+        assertEarlierBodyCannotPass("prepWithSucceedingCallback");
+        assertEarlierBodyCannotPass("prepWithPredicateCallback");
+        assertEarlierBodyCannotPass("prepWithTimeoutCallback");
+        assertEarlierBodyCannotPass("prepWithNestedCallback");
+        assertEarlierBodyCannotPass("prepWithLateRegistration");
+    }
+
+    private static void assertEarlierBodyCannotPass(String prep) throws Exception {
+        GameTestInstance instance = interactiveInstance(prep, 10);
         instance.start(null);
         tick(instance);
         assertTrue(instance.isInteractiveReady());
 
-        instance.runInteractiveAction("Actions.waitThenFail", action("waitThenFail"), 10);
+        instance.runInteractiveAction("Actions.waitThenFail", action("waitThenFail"), 3);
         tick(instance);
-        assertFalse(instance.isInteractiveReady());
+        assertFalse(prep, instance.isInteractiveReady());
         tick(instance);
         tick(instance);
         assertEquals(
+            prep,
             "FAILED",
             instance.interactive()
                 .lastBodyResult()
                 .outcome());
+    }
+
+    @Test
+    public void staticInitializerErrorFailsOnlyTheAction() throws Exception {
+        GameTestInstance instance = interactiveInstance("prepSync", 10);
+        instance.start(null);
+        tick(instance);
+        instance.runInteractiveAction("Broken.run", BrokenInitializer.class.getMethod("run", GameTestHelper.class), 10);
+        assertTrue(instance.isInteractiveReady());
+        assertEquals(
+            "initializer broke",
+            instance.interactive()
+                .lastBodyResult()
+                .message());
+    }
+
+    @Test
+    public void skipAfterSuccessRetractsThePass() throws Exception {
+        GameTestInstance instance = interactiveInstance("prepSync", 10);
+        instance.start(null);
+        tick(instance);
+        instance.runInteractiveAction("Actions.failPositioned", action("failPositioned"), 10);
+        instance.runInteractiveAction("Actions.succeedThenSkip", action("succeedThenSkip"), 10);
+        assertEquals(
+            "SKIPPED",
+            instance.interactive()
+                .lastBodyResult()
+                .outcome());
+    }
+
+    @Test
+    public void reportsOnlyTheStepThatCausedTheRetainedFailure() throws Exception {
+        GameTestInstance synchronous = interactiveInstance("prepSync", 10);
+        synchronous.start(null);
+        tick(synchronous);
+        synchronous.runInteractiveAction("Actions.failPositioned", action("failPositioned"), 10);
+        synchronous.runInteractiveAction("Actions.waitThenFail", action("waitThenFail"), 10);
+        for (int i = 0; i < 3; i++) tick(synchronous);
+        assertEquals(0, synchronous.failedStepIndex());
+
+        GameTestInstance sequenced = interactiveInstance("prepSync", 10);
+        sequenced.start(null);
+        tick(sequenced);
+        sequenced.runInteractiveAction("Actions.stepPass", action("stepPass"), 10);
+        tick(sequenced);
+        sequenced.runInteractiveAction("Actions.waitThenFail", action("waitThenFail"), 10);
+        for (int i = 0; i < 3; i++) tick(sequenced);
+        assertEquals(4, sequenced.failedStepIndex());
+    }
+
+    public static final class BrokenInitializer {
+
+        static {
+            if (true) throw new AssertionError("initializer broke");
+        }
+
+        public static void run(GameTestHelper helper) {
+            helper.succeed();
+        }
     }
 
     @Test
@@ -397,7 +465,7 @@ public class InteractiveScenarioTest {
 
         static final List<GameTestHelper> seenHelpers = new ArrayList<>();
         static final AtomicInteger cleanupCount = new AtomicInteger();
-        static final AtomicInteger spuriousDelayedRuns = new AtomicInteger();
+        static final AtomicInteger delayedEffects = new AtomicInteger();
         static final AtomicInteger predicatePolls = new AtomicInteger();
         static final AtomicInteger invariantCalls = new AtomicInteger();
         static GameTestInstance currentInstance;
@@ -405,7 +473,7 @@ public class InteractiveScenarioTest {
         static void reset() {
             seenHelpers.clear();
             cleanupCount.set(0);
-            spuriousDelayedRuns.set(0);
+            delayedEffects.set(0);
             predicatePolls.set(0);
             invariantCalls.set(0);
             currentInstance = null;
@@ -427,6 +495,31 @@ public class InteractiveScenarioTest {
 
         public static void prepWithSucceedingCallback(GameTestHelper helper) {
             helper.onEachTick("done", helper::succeed);
+        }
+
+        public static void prepWithPredicateCallback(GameTestHelper helper) {
+            helper.onEachTick("done", () -> helper.succeedWhen(() -> true));
+        }
+
+        public static void prepWithTimeoutCallback(GameTestHelper helper) {
+            helper.onEachTick("arm", helper::succeedAtTimeout);
+            helper.succeed();
+        }
+
+        public static void prepWithNestedCallback(GameTestHelper helper) {
+            helper.onEachTick("outer", () -> helper.onEachTick("inner", helper::succeed));
+            helper.succeed();
+        }
+
+        public static void prepWithLateRegistration(GameTestHelper helper) {
+            helper.succeed();
+            helper.succeedWhen(() -> true);
+            helper.succeedAtTimeout();
+        }
+
+        public static void succeedThenSkip(GameTestHelper helper) {
+            helper.succeed();
+            helper.assumeTrue(false, "late skip");
         }
 
         public static void waitThenFail(GameTestHelper helper) {
@@ -453,7 +546,7 @@ public class InteractiveScenarioTest {
 
         public static void delayedPass(GameTestHelper helper) {
             currentInstance.scheduleDelayed(1, helper::succeed);
-            currentInstance.scheduleDelayed(2, spuriousDelayedRuns::incrementAndGet);
+            currentInstance.scheduleDelayed(2, delayedEffects::incrementAndGet);
         }
 
         public static void predicatePass(GameTestHelper helper) {

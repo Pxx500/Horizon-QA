@@ -268,6 +268,14 @@ final class LiveProtocol {
         return addressedTo(saved, target);
     }
 
+    /** Replaces the outcome when settlement fails, keeping the run's test data for history and retries. */
+    static String withOutcome(String json, LiveCode code, String message) {
+        JsonObject result = JSON.fromJson(json, JsonObject.class);
+        result.addProperty("code", code.name());
+        result.addProperty("message", message);
+        return JSON.toJson(result);
+    }
+
     static String addressedTo(JsonObject result, LiveRequest target) {
         result.addProperty("seq", target.seq());
         result.addProperty("command", target.command());

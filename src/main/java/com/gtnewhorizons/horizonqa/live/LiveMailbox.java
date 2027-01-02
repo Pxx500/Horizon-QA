@@ -232,5 +232,19 @@ final class LiveMailbox implements AutoCloseable {
         }
         if (interrupted) Thread.currentThread()
             .interrupt();
+        LiveRequest abandoned;
+        while ((abandoned = commands.poll()) != null) {
+            if (abandoned.seq() == 0) continue;
+            boolean stop = "stop".equals(abandoned.command());
+            try {
+                protocol.respond(
+                    abandoned,
+                    stop ? LiveCode.OK : LiveCode.RUN_INTERRUPTED,
+                    stop ? null : "Live session closed before the request started",
+                    new JsonObject());
+            } catch (IOException failure) {
+                LOG.error("Cannot reply to an abandoned live request", failure);
+            }
+        }
     }
 }

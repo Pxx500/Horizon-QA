@@ -59,9 +59,7 @@ public class GameTestInstance {
     private int tickCount = 0;
     private GameTestHelper helper;
     private InteractiveScenario interactive;
-    private boolean inTickStart;
-    private boolean clearDelayedActions;
-    private boolean inEarlierBodyCallback;
+    private EachTickCallback runningCallback;
     private Throwable failureCause;
     private Throwable cleanupFailureCause;
     private String failureContext = "";
@@ -161,7 +159,17 @@ public class GameTestInstance {
         return interactive != null && !interactive.isTerminated();
     }
 
-    private int currentBody() {
+    /**
+     * Whether the running code may complete the current body. Callbacks from earlier bodies stay active as supply or
+     * invariants. They can fail a later action, but only the action itself can arrange its success.
+     */
+    private boolean controlsCompletion() {
+        return !scenarioOpen() || (interactive.isExecuting() && authorBody() == interactive.bodyNumber());
+    }
+
+    /** The body whose code is running. A callback registered by another callback belongs to the same body. */
+    private int authorBody() {
+        if (runningCallback != null) return runningCallback.body;
         return interactive == null ? 0 : interactive.bodyNumber();
     }
 
@@ -213,7 +221,9 @@ public class GameTestInstance {
             Throwable cause = e.getCause();
             FatalErrors.rethrow(cause);
             fail(cause != null ? cause : e);
-        } catch (IllegalAccessException | RuntimeException | LinkageError e) {
+        } catch (Throwable e) {
+            // A static initializer can throw any error directly through reflection
+            FatalErrors.rethrow(e);
             fail(e);
         }
         if (scenarioOpen() && interactive.phase() == InteractiveScenario.Phase.SETTLING) {
@@ -265,32 +275,21 @@ public class GameTestInstance {
         tickCount++;
         recorder.clock()
             .advance();
-        if (!isExecuting()) return;
         if (interactive != null) interactive.onTickStart();
 
-        inTickStart = true;
-        try {
-            Iterator<DelayedAction> it = delayedActions.iterator();
-            while (it.hasNext()) {
-                DelayedAction action = it.next();
-                if (tickCount >= action.triggerTick) {
-                    try {
-                        action.action.run();
-                    } catch (Throwable t) {
-                        FatalErrors.rethrow(t);
-                        fail(t);
-                        return;
-                    }
-                    it.remove();
-                    if (!isExecuting()) return;
-                }
+        // World effects such as a redstone pulse must end on time even if the body that started them is over
+        Iterator<DelayedAction> it = delayedActions.iterator();
+        while (it.hasNext()) {
+            DelayedAction action = it.next();
+            if (tickCount < action.triggerTick) continue;
+            it.remove();
+            try {
+                action.action.run();
+            } catch (Throwable t) {
+                FatalErrors.rethrow(t);
+                fail(t);
             }
-        } finally {
-            inTickStart = false;
-            if (clearDelayedActions) {
-                delayedActions.clear();
-                clearDelayedActions = false;
-            }
+            if (status != GameTestStatus.RUNNING) return;
         }
 
         if (sequence != null && isExecuting()) {
@@ -315,7 +314,7 @@ public class GameTestInstance {
             for (EachTickCallback callback : callbacks) {
                 if (!callback.isEnabled()) continue;
                 try {
-                    inEarlierBodyCallback = callback.body != currentBody();
+                    runningCallback = callback;
                     callback.runCallback();
                     if (status != GameTestStatus.RUNNING) return;
                 } catch (Throwable t) {
@@ -325,7 +324,7 @@ public class GameTestInstance {
                     fail(t);
                     if (status != GameTestStatus.RUNNING || interactive == null) return;
                 } finally {
-                    inEarlierBodyCallback = false;
+                    runningCallback = null;
                 }
             }
         }
@@ -404,10 +403,7 @@ public class GameTestInstance {
     public void succeed() {
         if (status != GameTestStatus.RUNNING) return;
         if (scenarioOpen()) {
-            // Earlier invariants may still fail an action, but only the action itself can report success
-            if (interactive.isExecuting() && !inEarlierBodyCallback) {
-                completeInteractiveBody(GameTestStatus.PASSED, null);
-            }
+            if (controlsCompletion()) completeInteractiveBody(GameTestStatus.PASSED, null);
             return;
         }
         status = GameTestStatus.PASSED;
@@ -432,7 +428,7 @@ public class GameTestInstance {
                 if (interactive.isExecuting()) {
                     endInteractiveBodyState();
                     interactive.enterSettling(GameTestStatus.SKIPPED.name(), assumption.getMessage());
-                }
+                } else interactive.retractSuccess(GameTestStatus.SKIPPED, assumption.getMessage());
                 failureContext = "";
                 return;
             }
@@ -492,7 +488,7 @@ public class GameTestInstance {
         boolean wasExecuting = interactive.isExecuting();
         if (wasExecuting) endInteractiveBodyState();
         if (outcomeStatus != GameTestStatus.PASSED) {
-            if (interactive.recordFirstFailure(outcomeStatus, cause, failureContext, detail)) {
+            if (interactive.recordFirstFailure(outcomeStatus, cause, failureContext, detail, stepResults().size())) {
                 recordFailure(outcomeStatus, cause, detail);
                 captureFailureBeforeCleanup();
             } else {
@@ -507,8 +503,6 @@ public class GameTestInstance {
     private void endInteractiveBodyState() {
         succeedWhen = null;
         succeedAtTimeout = false;
-        if (inTickStart) clearDelayedActions = true;
-        else delayedActions.clear();
         if (sequence != null) sequence.endInteractiveBody(tickCount);
     }
 
@@ -728,8 +722,8 @@ public class GameTestInstance {
 
     public SequenceRunner startSequence() {
         if (scenarioOpen()) {
-            if (!interactive.isExecuting()) {
-                throw new IllegalStateException("Cannot start a sequence while the interactive scenario is idle");
+            if (!controlsCompletion()) {
+                throw new IllegalStateException("Only the running interactive action can start a sequence");
             }
             if (interactive.markSequenceUsed()) {
                 throw new IllegalStateException("A test can own only one sequence");
@@ -766,6 +760,23 @@ public class GameTestInstance {
         return sequence == null ? java.util.Collections.emptyList() : sequence.stepResults();
     }
 
+    /** One-based index of the sequence step that caused the reported failure, or zero. */
+    public int failedStepIndex() {
+        List<StepResult> steps = stepResults();
+        int first = 0;
+        int last = steps.size();
+        if (interactive != null && interactive.hasFailure()) {
+            first = interactive.failure()
+                .precedingSteps();
+            last = interactive.failure()
+                .lastStep();
+        }
+        for (StepResult step : steps.subList(first, last)) {
+            if ("FAILED".equals(step.status())) return step.index();
+        }
+        return 0;
+    }
+
     String describeProgress() {
         String phase = status.isDone() ? "cleanup"
             : scenarioOpen() ? "interactive " + interactive.phase() : "execution";
@@ -797,6 +808,7 @@ public class GameTestInstance {
         if (predicate == null) {
             throw new IllegalArgumentException("succeedWhen predicate must not be null");
         }
+        if (!controlsCompletion()) return;
         if (this.succeedWhen != null) {
             throw new IllegalStateException("succeedWhen has already been set on this test");
         }
@@ -804,7 +816,7 @@ public class GameTestInstance {
     }
 
     public void setSucceedAtTimeout() {
-        succeedAtTimeout = true;
+        if (controlsCompletion()) succeedAtTimeout = true;
     }
 
     public TickCallbackHandle addEachTickCallback(String name, Runnable callback, boolean enabled) {
@@ -839,7 +851,7 @@ public class GameTestInstance {
 
         private final String name;
         private final Runnable callback;
-        private final int body = currentBody();
+        private final int body = authorBody();
         private boolean enabled;
         private boolean removed;
 

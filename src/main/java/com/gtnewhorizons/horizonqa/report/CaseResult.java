@@ -20,7 +20,8 @@ import com.gtnewhorizons.horizonqa.internal.GameTestStatus;
 @Desugar
 public record CaseResult(String id, String classname, String name, Status status, boolean required, int tickCount,
     double timeSeconds, String failureMessage, String failureType, String failureTrace, List<String> outputLines,
-    String blockedByIssueId, CaseTiming timing, List<StepResult> steps, FailureDiagnostic diagnostic) {
+    String blockedByIssueId, CaseTiming timing, List<StepResult> steps, FailureDiagnostic diagnostic,
+    int failedStepIndex) {
 
     private static final String PARAMETERS_PREFIX = "parameters=";
     public static final String CLEANUP_ERROR = "CLEANUP_ERROR";
@@ -54,7 +55,8 @@ public record CaseResult(String id, String classname, String name, Status status
             blockedByIssueId,
             timing,
             steps,
-            null);
+            null,
+            0);
     }
 
     /** Creates a result without runtime measurements, for skipped or externally supplied cases */
@@ -131,7 +133,8 @@ public record CaseResult(String id, String classname, String name, Status status
             "",
             inst.timing(),
             inst.stepResults(),
-            diagnostic(inst.getStatus(), cause));
+            diagnostic(inst.getStatus(), cause),
+            inst.failedStepIndex());
     }
 
     private static FailureDiagnostic diagnostic(GameTestStatus status, Throwable cause) {

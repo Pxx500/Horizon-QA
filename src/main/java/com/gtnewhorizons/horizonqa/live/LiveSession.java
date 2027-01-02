@@ -765,7 +765,7 @@ public final class LiveSession {
                     .isTerminated()) {
                 scenario = instance.interactive()
                     .snapshot(active.request.seq(), active.testId());
-            } else if (active.testId() != null) {
+            } else if (instance == null && active.testId() != null) {
                 scenario = new InteractiveScenario.Snapshot(
                     active.request.seq(),
                     active.testId(),
@@ -867,12 +867,7 @@ public final class LiveSession {
             settled = reply.cells()
                 .isEmpty() ? reply.json() : reply.settle(server.worldServerForDimension(0));
         } catch (RuntimeException | LinkageError failure) {
-            settled = protocol.reply(
-                active.request,
-                LiveCode.INTERNAL_ERROR,
-                failure.toString(),
-                Collections.emptyList(),
-                new JsonObject());
+            settled = LiveProtocol.withOutcome(reply.json(), LiveCode.INTERNAL_ERROR, failure.toString());
         }
         // Persist only after player restoration and the final cell check, so a retry sees the same result
         if (active.interactive) settled = saveRun(settled);
@@ -950,7 +945,10 @@ public final class LiveSession {
         }
         if (active != null) {
             LiveRequest pending = active.outstandingRequest();
-            if (pendingReply != null && active.interactive) saveRun(pendingReply.json());
+            String interruption = "Live session ended: " + shutdown.reason();
+            if (pendingReply != null) {
+                saveRun(LiveProtocol.withOutcome(pendingReply.json(), LiveCode.RUN_INTERRUPTED, interruption));
+            }
             if (pendingReply == null) {
                 ReportedRun.requestAbort("Live session stopped");
                 try {
@@ -961,7 +959,7 @@ public final class LiveSession {
             }
             finishActiveProfile();
             if (pending != null) {
-                respond(pending, LiveCode.RUN_INTERRUPTED, "Live session ended: " + shutdown.reason());
+                respond(pending, LiveCode.RUN_INTERRUPTED, interruption);
             }
             active = null;
             pendingReply = null;

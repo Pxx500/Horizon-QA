@@ -40,7 +40,7 @@ public final class InteractiveScenario {
     private int settleTicks;
 
     @Desugar
-    record Failure(GameTestStatus status, Throwable cause, String context) {}
+    record Failure(GameTestStatus status, Throwable cause, String context, int precedingSteps, int lastStep) {}
 
     private Failure failure;
     private String currentAction;
@@ -157,15 +157,19 @@ public final class InteractiveScenario {
         return settleTicks++ >= SETTLE_LIMIT_TICKS;
     }
 
-    boolean recordFirstFailure(GameTestStatus status, Throwable cause, String context, String detail) {
-        // A callback or the body itself can still throw after succeed() on the same tick
+    /** A callback or the body itself can still throw after succeed() on the same tick. */
+    void retractSuccess(GameTestStatus status, String detail) {
         if (phase == Phase.SETTLING && GameTestStatus.PASSED.name()
             .equals(pendingBodyOutcome)) {
             pendingBodyOutcome = status.name();
             pendingBodyMessage = detail;
         }
+    }
+
+    boolean recordFirstFailure(GameTestStatus status, Throwable cause, String context, String detail, int stepCount) {
+        retractSuccess(status, detail);
         if (failure != null) return false;
-        failure = new Failure(status, cause, context);
+        failure = new Failure(status, cause, context, bodyStepStartIndex, stepCount);
         return true;
     }
 

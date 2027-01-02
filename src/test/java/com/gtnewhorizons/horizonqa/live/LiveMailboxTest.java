@@ -173,6 +173,25 @@ public class LiveMailboxTest {
     }
 
     @Test
+    public void closingAnswersRequestsThatNeverReachedTheServerThread() throws Exception {
+        LiveProtocol.write(requests.resolve("000001.request.json"), request(1, "run", "{}"));
+        LiveProtocol.write(requests.resolve("000002.request.json"), request(2, "stop", "{}"));
+        LiveProtocol.write(requests.resolve("000003.request.json"), request(3, "status", "{}"));
+        LiveMailbox mailbox = new LiveMailbox(protocol);
+        mailbox.start();
+        await(() -> Files.exists(protocol.replyFile(3)));
+        mailbox.close();
+        assertEquals(
+            "RUN_INTERRUPTED",
+            read(protocol.replyFile(1)).get("code")
+                .getAsString());
+        assertEquals(
+            "OK",
+            read(protocol.replyFile(2)).get("code")
+                .getAsString());
+    }
+
+    @Test
     public void markerQueuesOneStopAndHealthyStatusOmitsStack() throws Exception {
         Files.createFile(protocol.root.resolve("stop"));
         LiveProtocol.write(requests.resolve("000001.request.json"), request(1, "status", "{}"));

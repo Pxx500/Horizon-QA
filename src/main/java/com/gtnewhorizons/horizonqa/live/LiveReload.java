@@ -1,6 +1,8 @@
 package com.gtnewhorizons.horizonqa.live;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -9,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 
 import net.minecraft.launchwrapper.Launch;
 import net.minecraft.launchwrapper.LaunchClassLoader;
@@ -154,7 +157,7 @@ final class LiveReload {
             }
         }
 
-        private void validateDynamicClasses() throws RequestException {
+        private void validateDynamicClasses(Path directory) throws IOException, RequestException {
             if (!plan.dynamicClasses()
                 .isEmpty()
                 || !plan.removedDynamicClasses()
@@ -163,6 +166,12 @@ final class LiveReload {
                 for (Map.Entry<String, byte[]> entry : plan.dynamicClasses()
                     .entrySet()) {
                     AgentBridge.checkName(entry.getKey(), entry.getValue());
+                    if (ReloadState.isShadowed(Launch.classLoader, entry.getKey(), entry.getValue(), directory)) {
+                        throw new RequestException(
+                            LiveCode.INVALID_STATE,
+                            "The runtime classpath already contains a different " + entry.getKey()
+                                + ". Rename the new class");
+                    }
                 }
             }
         }
@@ -172,7 +181,7 @@ final class LiveReload {
             plan = planChanges(protocol, request, state);
             warnings.addAll(plan.warnings());
             rejectBlocked(plan);
-            validateDynamicClasses();
+            validateDynamicClasses(protocol.root.resolve("dynamic"));
             prepareRedefinitions(state, replay);
         }
 
@@ -184,28 +193,12 @@ final class LiveReload {
                 if ("CLASS_NOT_UNLOADED".equals(warning.code()) && state.isDefinedDynamic(warning.subject())) continue;
                 warnings.add(warning);
             }
-            Map<String, byte[]> prepResources = preparationPlan == null ? Collections.emptyMap()
-                : preparationPlan.overlayResources();
-            for (Map.Entry<String, byte[]> entry : raw.overlayResources()
-                .entrySet()) {
-                if (!Arrays.equals(entry.getValue(), prepResources.get(entry.getKey()))) {
-                    warnings.add(
-                        new PlanWarning(
-                            "RESOURCE_NOT_RELOADED",
-                            entry.getKey(),
-                            "Structure resources keep the preparation overlay during an interactive scenario"));
-                }
-            }
-            Set<String> prepDeleted = preparationPlan == null ? Collections.emptySet()
-                : preparationPlan.deletedStructureResources();
-            for (String path : raw.deletedStructureResources()) {
-                if (!prepDeleted.contains(path)) {
-                    warnings.add(
-                        new PlanWarning(
-                            "RESOURCE_NOT_RELOADED",
-                            path,
-                            "Structure resources keep the preparation overlay during an interactive scenario"));
-                }
+            for (String path : staleResources(protocol, raw, preparationPlan)) {
+                warnings.add(
+                    new PlanWarning(
+                        "RESOURCE_NOT_RELOADED",
+                        path,
+                        "Structure resources keep the preparation overlay during an interactive scenario"));
             }
             if (!raw.redefineClasses()
                 .isEmpty()) {
@@ -231,7 +224,34 @@ final class LiveReload {
                 Collections.emptySet(),
                 Collections.emptyList(),
                 Collections.emptyList());
-            validateDynamicClasses();
+            validateDynamicClasses(protocol.root.resolve("dynamic"));
+        }
+
+        private static Set<String> staleResources(LiveProtocol protocol, ClassPlan current, ClassPlan prepared) {
+            Map<String, byte[]> overlay = prepared == null ? Collections.emptyMap() : prepared.overlayResources();
+            Set<String> deleted = prepared == null ? Collections.emptySet() : prepared.deletedStructureResources();
+            Set<String> stale = new TreeSet<>(current.deletedStructureResources());
+            stale.removeAll(deleted);
+            current.overlayResources()
+                .forEach((path, bytes) -> { if (!Arrays.equals(bytes, overlay.get(path))) stale.add(path); });
+            // A path missing from the stage matches the launch baseline again, unless it came from scratch sources
+            Set<String> reverted = new TreeSet<>(overlay.keySet());
+            reverted.addAll(deleted);
+            reverted.removeAll(
+                current.overlayResources()
+                    .keySet());
+            reverted.removeAll(current.deletedStructureResources());
+            Path baseline = protocol.root.resolve("baseline");
+            for (String path : reverted) {
+                if (Files.exists(
+                    baseline.resolve("mod")
+                        .resolve(path))
+                    || Files.exists(
+                        baseline.resolve("test")
+                            .resolve(path)))
+                    stale.add(path);
+            }
+            return stale;
         }
 
         void apply(LiveProtocol protocol, ReloadState state) throws IOException, RequestException {

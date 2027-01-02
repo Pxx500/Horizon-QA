@@ -9,6 +9,8 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
@@ -252,6 +254,92 @@ public class LiveInteractiveSessionTest {
             resourceChange.warnings.get(0)
                 .subject()
                 .endsWith("changed.json"));
+
+        // 5. Returning to the launch structure still leaves the preparation overlay active
+        for (String tree : new String[] { "baseline", "stage" }) {
+            Path directory = tree.equals("stage") ? p.stage(6) : root.resolve(tree);
+            Files.write(
+                Files.createDirectories(directory.resolve("test/assets/demo/horizonqastructures"))
+                    .resolve("prep.json"),
+                new byte[] { 3 });
+        }
+        LiveReload.Batch reverted = new LiveReload.Batch();
+        reverted.prepareAddOnly(
+            p,
+            new LiveProtocol.LiveRequest(6, "act", new JsonObject()),
+            new ReloadState(root.resolve("baseline")),
+            prepPlan);
+        assertEquals(1, reverted.warnings.size());
+        assertTrue(
+            reverted.warnings.get(0)
+                .subject()
+                .endsWith("prep.json"));
+    }
+
+    @Test
+    public void dynamicClassMustNotBeShadowedByTheRuntimeClasspath() throws Exception {
+        Path runtime = folder.newFolder("runtime classes")
+            .toPath();
+        Path dynamic = folder.newFolder("dynamic classes")
+            .toPath();
+        byte[] old = emptyClass("scratch/Taken", false);
+        byte[] changed = emptyClass("scratch/Taken", true);
+        Files.write(
+            Files.createDirectories(runtime.resolve("scratch"))
+                .resolve("Taken.class"),
+            old);
+        Files.write(
+            Files.createDirectories(dynamic.resolve("scratch"))
+                .resolve("Own.class"),
+            old);
+        try (URLClassLoader loader = new URLClassLoader(
+            new URL[] { runtime.toUri()
+                .toURL(),
+                dynamic.toUri()
+                    .toURL() },
+            null)) {
+            assertTrue(ReloadState.isShadowed(loader, "scratch.Taken", changed, dynamic));
+            assertFalse(ReloadState.isShadowed(loader, "scratch.Taken", old, dynamic));
+            assertFalse(ReloadState.isShadowed(loader, "scratch.Own", changed, dynamic));
+            assertFalse(ReloadState.isShadowed(loader, "scratch.New", changed, dynamic));
+        }
+    }
+
+    @Test
+    public void shutdownDuringClientSettlementIsNotStoredAsSuccess() throws Exception {
+        int runSeq = startInteractiveReady("prepared");
+        HorizonQAMod.proxy = new CommonProxy() {
+
+            @Override
+            public void completeLiveRun(Runnable completion) {
+                // The client never becomes idle
+            }
+        };
+        int finishSeq = submit("finish", "{\"seq\":" + runSeq + "}");
+        await(() -> {
+            if (LiveGate.beforeTick(null)) tickOnce();
+            return Suite.cleanupCount.get() == 1;
+        });
+        for (int i = 0; i < 3; i++) {
+            if (LiveGate.beforeTick(null)) tickOnce();
+        }
+        assertFalse(Files.exists(protocol.replyFile(finishSeq)));
+        LiveGate.shutdown("server-stopped", null);
+        JsonObject saved = read(
+            protocol.run(runSeq)
+                .resolve("live.json"));
+        assertEquals(
+            "RUN_INTERRUPTED",
+            saved.get("code")
+                .getAsString());
+        assertTrue(
+            saved.getAsJsonObject("data")
+                .get("interactive")
+                .getAsBoolean());
+        assertEquals(
+            "RUN_INTERRUPTED",
+            read(protocol.replyFile(finishSeq)).get("code")
+                .getAsString());
     }
 
     @Test

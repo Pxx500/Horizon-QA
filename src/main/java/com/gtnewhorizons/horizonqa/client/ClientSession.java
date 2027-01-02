@@ -8,6 +8,8 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -46,7 +48,7 @@ public final class ClientSession {
     // Publishes the original client failure for the server tick to rethrow, not mutable test state
     @SuppressWarnings("java:S3077")
     private volatile Throwable failure;
-    private volatile boolean failureReported;
+    private final AtomicReference<Throwable> unreportedFailure = new AtomicReference<>();
     private boolean captureFailureFrame;
     private Thread clientThread;
     private String waitingForInput = "";
@@ -95,14 +97,18 @@ public final class ClientSession {
         session.ownerClient = ownerClient;
         helper.afterTestAsync(100, () -> session.close(helper.hasFailed()));
         helper.afterTest(() -> session.diagnostics.forEach(helper::recordDiagnostic));
-        helper.onEachTick("client lifecycle", () -> {
-            Throwable error = session.failure;
-            if (error != null) {
-                session.failureReported = true;
-                ClientSession.<RuntimeException>rethrow(error);
-            }
-        });
+        session.reportFailuresTo(helper);
         active = session;
+    }
+
+    private void reportFailuresTo(GameTestHelper helper) {
+        helper.onEachTick("client lifecycle", () -> {
+            Throwable error = unreportedFailure.getAndSet(null);
+            if (error == null) return;
+            // An interactive scenario disables a callback that throws, but later actions need their own failures
+            reportFailuresTo(helper);
+            ClientSession.<RuntimeException>rethrow(error);
+        });
     }
 
     public ClientTaskQueue operations() {
@@ -181,7 +187,8 @@ public final class ClientSession {
             failure.addSuppressed(error);
             session.retainFatalCleanup(error);
         }
-        if (session.failure != null && !session.failureReported) failure.addSuppressed(session.failure);
+        Throwable unreported = session.unreportedFailure.get();
+        if (unreported != null) failure.addSuppressed(unreported);
         if (session.cleanupError != null) failure.addSuppressed(session.cleanupError);
         if (session.captures != null && !session.captures.isDone())
             failure.addSuppressed(new IllegalStateException("PNG writes still pending at shutdown"));
@@ -236,7 +243,9 @@ public final class ClientSession {
     public CompletableFuture<Void> hold(Function<GameSettings, KeyBinding> binding, int ticks) {
         if (ticks <= 0) throw new IllegalArgumentException("Hold duration must be positive");
         HoldProgress progress = new HoldProgress(ticks);
-        return operations.submit(Phase.START, () -> {
+        AtomicBoolean abandoned = new AtomicBoolean();
+        CompletableFuture<Void> hold = operations.submit(Phase.START, () -> {
+            if (abandoned.get()) throw new CancellationException("Hold ended before it started");
             Minecraft mc = Minecraft.getMinecraft();
             if (mc.theWorld == null || mc.thePlayer == null || mc.currentScreen != null)
                 throw new IllegalStateException("Holding a binding requires an active world and player with no screen");
@@ -261,6 +270,9 @@ public final class ClientSession {
                 LwjglInput.end();
                 return null;
             }));
+        // Cancelling the composed future does not reach the queued press. A started hold must still release its key
+        hold.whenComplete((ignored, error) -> { if (hold.isCancelled()) abandoned.set(true); });
+        return hold;
     }
 
     public CompletableFuture<File> capture(String checkpoint) {
@@ -296,6 +308,7 @@ public final class ClientSession {
     public static boolean failActive(Throwable error) {
         ClientSession session = active;
         if (session == null) return false;
+        session.unreportedFailure.compareAndSet(null, error);
         if (session.failure == null) {
             session.failure = error;
             GuiScreen screen = Minecraft.getMinecraft().currentScreen;
@@ -326,7 +339,8 @@ public final class ClientSession {
         }
         retainFatalCleanup(captureError);
         if (captureError != null) diagnostics.add("captureFailure=" + captureError);
-        Throwable error = failure != null && !failureReported ? failure : cleanupError;
+        Throwable unreported = unreportedFailure.get();
+        Throwable error = unreported != null ? unreported : cleanupError;
         if (error != null && cleanupError != null && error != cleanupError) error.addSuppressed(cleanupError);
         if (error != null && captureError != null && error != captureError) error.addSuppressed(captureError);
         completeTeardown(error == null ? captureError : error);

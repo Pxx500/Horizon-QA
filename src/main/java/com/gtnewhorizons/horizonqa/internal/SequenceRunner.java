@@ -29,6 +29,7 @@ public final class SequenceRunner implements GameTestSequence {
     private long currentScheduledTick = 0;
     private long lastScheduledTick = -1;
     private TestPhase lastPhase = null;
+    private SequenceStep executing;
     private boolean hasEvents = false;
 
     public SequenceRunner(GameTestInstance instance) {
@@ -320,7 +321,8 @@ public final class SequenceRunner implements GameTestSequence {
     /** Discards remaining steps and cancels any in-flight future without running permanent end actions. */
     void endInteractiveBody(long currentTick) {
         cancelActiveOperation();
-        interruptActiveStep(currentTick);
+        // A step that ends the body from its own callback still completes normally
+        if (pendingSteps.peek() != executing) interruptActiveStep(currentTick);
         pendingSteps.clear();
     }
 
@@ -358,7 +360,7 @@ public final class SequenceRunner implements GameTestSequence {
             if (head.kind == StepKind.WAIT_UNTIL) {
                 head.attempts++;
                 try {
-                    head.action.run();
+                    execute(head);
                     long schedulingDelay = currentTick - head.scheduledTick;
                     head.complete(currentTick);
                     recordFinished(head);
@@ -388,7 +390,7 @@ public final class SequenceRunner implements GameTestSequence {
                     continue;
                 }
                 try {
-                    head.action.run();
+                    execute(head);
                     head.complete(currentTick);
                     recordFinished(head);
                     pendingSteps.poll();
@@ -399,6 +401,15 @@ public final class SequenceRunner implements GameTestSequence {
                     throw e;
                 }
             }
+        }
+    }
+
+    private void execute(SequenceStep step) {
+        executing = step;
+        try {
+            step.action.run();
+        } finally {
+            executing = null;
         }
     }
 
